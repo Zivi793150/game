@@ -54,12 +54,14 @@ import Chat from './Chat'
           logApiResponse(url, response.status, data)
           
           if (data.ok) {
-            setBattleState(data)
             const finished = (data.status === 'finished')
             
-            // Не сбрасываем isMyTurn из poll, если игрок в процессе принятия решения
-            // (adjacentEnemy не null - ждет выбора "стоять или атаковать")
+            // Не перезаписываем battleState из поллинга, если игрок в процессе принятия решения
+            // (adjacentEnemy не null - ждет выбора "стоять или атаковать").
+            // Иначе запрос поллинга, отправленный ДО хода, может прийти ПОСЛЕ ответа на ход
+            // и перезаписать позиции старыми данными — фишка визуально возвращается назад.
             if (!adjacentEnemy && !pendingMoveTarget) {
+              setBattleState(data)
               setIsMyTurn(!finished && Number(data.current_turn) === Number(myUserId))
             }
             setTimeLeft(data.move_time_left || 30)
