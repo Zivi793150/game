@@ -313,6 +313,8 @@ import Chat from './Chat'
         const result = await response.json()
         if (result.ok) {
           setBattleState(result.battle)
+          const myUserId = user?.id ?? user?.user_id
+          setIsMyTurn(result.battle?.status !== 'finished' && Number(result.battle.current_turn) === Number(myUserId))
         } else {
           showNotification(`❌ ${result.error}`, 'error')
         }
@@ -2028,20 +2030,26 @@ import Chat from './Chat'
                         </>
                       )}
                     </div>
-                    <div className="flex gap-2">
-                      <button
-                        onClick={combatReveal}
-                        className="flex-1 bg-blue-600 hover:bg-blue-700 text-white font-semibold py-2 px-3 rounded-lg transition-colors text-sm"
-                      >
-                        Показать ещё
-                      </button>
-                      <button
-                        onClick={combatStop}
-                        className="flex-1 bg-red-600 hover:bg-red-700 text-white font-semibold py-2 px-3 rounded-lg transition-colors text-sm"
-                      >
-                        Стоп
-                      </button>
-                    </div>
+                    {isMyTurn ? (
+                      <div className="flex gap-2">
+                        <button
+                          onClick={combatReveal}
+                          className="flex-1 bg-blue-600 hover:bg-blue-700 text-white font-semibold py-2 px-3 rounded-lg transition-colors text-sm"
+                        >
+                          Показать ещё
+                        </button>
+                        <button
+                          onClick={combatStop}
+                          className="flex-1 bg-red-600 hover:bg-red-700 text-white font-semibold py-2 px-3 rounded-lg transition-colors text-sm"
+                        >
+                          Стоп
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="text-center text-yellow-300 text-sm py-2">
+                        ⏳ Ждём хода соперника...
+                      </div>
+                    )}
                   </div>
                 )}
 
