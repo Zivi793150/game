@@ -9,7 +9,7 @@ from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from typing import Optional, List, Dict, Any, Tuple
 
-from flask import Flask, request, jsonify, session
+from flask import Flask, request, jsonify, session, send_from_directory
 from flask_cors import CORS
 from peewee import (
     SqliteDatabase, Model, CharField, IntegerField, TextField,
@@ -3617,9 +3617,23 @@ def autotest_force_turn(game_id: int) -> Any:
 
 
 # =============================================================================
+# СТАТИЧЕСКИЕ ФАЙЛЫ (продакшн)
+# =============================================================================
+
+FRONTEND_DIST = os.path.join(os.path.dirname(__file__), 'frontend', 'dist')
+
+@app.route('/', defaults={'path': ''})
+@app.route('/<path:path>')
+def serve_frontend(path):
+    if path and os.path.exists(os.path.join(FRONTEND_DIST, path)):
+        return send_from_directory(FRONTEND_DIST, path)
+    return send_from_directory(FRONTEND_DIST, 'index.html')
+
+
+# =============================================================================
 # ЗАПУСК ПРИЛОЖЕНИЯ
 # =============================================================================
 
 if __name__ == '__main__':
     init_db()
-    app.run(debug=True, host='0.0.0.0', port=4444)
+    app.run(debug=False, host='127.0.0.1', port=8000)
