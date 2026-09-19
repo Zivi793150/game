@@ -11,6 +11,7 @@ from typing import Optional, List, Dict, Any, Tuple
 
 from flask import Flask, request, jsonify, session, send_from_directory
 from flask_cors import CORS
+from flask_socketio import SocketIO, emit, join_room, leave_room
 from peewee import (
     SqliteDatabase, Model, CharField, IntegerField, TextField,
     DateTimeField, ForeignKeyField, CompositeKey
@@ -47,8 +48,96 @@ SHIP_STRENGTH_MAP: Dict[str, int] = {
     'М': 1, 'СМ': 0, 'ВМБ': 0,
 }
 
-GROUPABLE_TYPES: set = {'КР', 'Л', 'ЭС', 'Ф', 'ТК', 'ТР', 'СТ'}
-INDIVIDUAL_TYPES: set = {'БДК', 'А', 'С', 'ТН', 'М', 'СМ', 'Т', 'ПЛ', 'КРПЛ', 'АБ', 'ВМБ'}
+# Групповой рейтинг по правилам игры Адмирал (от слабейшего к сильнейшему).
+# Ключ — кортеж отсортированных типов (например, ('КР','КР','КР') для трёх крейсеров).
+# Значение — позиция в рейтинге (1 = слабейший). Чем выше число — тем сильнее группа.
+# Рейтинг включает и одиночные корабли, и группы 2-3 корабля.
+# Рейтинг соответствует официальным правилам игры Адмирал
+GROUP_RANK: Dict[Tuple[str, ...], int] = {}
+_ranking_order: List[Tuple[str, ...]] = [
+    # Группы 2-3 корабля и одиночные фишки (от слабейшей к сильнейшей).
+    # Согласно официальным правилам игры Адмирал
+    ('СТ',),                          # 1
+    ('СТ', 'СТ'),                     # 2
+    ('ТР', 'ТР'),                     # 3
+    ('ПЛ',),                          # 4
+    ('ТК', 'ТК'),                     # 5
+    ('ТК', 'ТК', 'ТК'),               # 6
+    ('Ф',),                           # 7
+    ('ЭС',),                          # 8
+    ('Ф', 'Ф'),                       # 9
+    ('Л',),                           # 10
+    ('КР',),                          # 11
+    ('ЭС', 'ЭС'),                     # 12
+    ('Ф', 'Ф', 'Ф'),                  # 13
+    ('Л', 'ЭС'),                      # 14: Л+ЭС
+    ('ЭС', 'ЭС', 'ЭС'),               # 15
+    ('БДК',),                         # 16
+    ('Л', 'Л'),                       # 17
+    ('КР', 'КР'),                     # 18
+    ('Л', 'ЭС', 'ЭС'),                # 19: Л+2ЭС
+    ('Л', 'Л', 'ЭС'),                 # 20: 2Л+ЭС
+    ('А',),                           # 21
+    ('КР', 'КР', 'КР'),               # 22
+    ('БДК', 'БДК'),                   # 23 - самая сильная группа
+]
+for _i, _key in enumerate(_ranking_order):
+    GROUP_RANK[_key] = _i + 1
+del _i, _key, _ranking_order
+
+def _group_rank(ships: List[Dict[str, Any]], revealed_n: int) -> int:
+    """Возвращает позицию в групповом рейтинге для первых revealed_n кораблей.
+    Если revealed_n == 0 — ранг 0 (ничего не показано).
+    Если revealed_n >= 1 — типы первых revealed_n кораблей сортируются,
+    ищется в GROUP_RANK. Если комбинация не найдена (редкий случай),
+    возвращается сумма индивидуальных сил (фолбэк), но не выше минимального
+    известного ранга, чтобы одиночные неучтённые корабли не побеждали группы.
+    """
+    visible = (ships or [])[:max(0, revealed_n)]
+    if not visible:
+        return 0
+    types = tuple(sorted(s.get('type', '') for s in visible))
+    rank = GROUP_RANK.get(types)
+    if rank is not None:
+        return rank
+    # Фолбэк: если комбинация не в таблице (например, смешанные цвета,
+    # или неучтённые одиночные типы), используем сумму индивидуальных сил,
+    # но капим сверху минимальным известным рангом.
+    raw = sum(SHIP_STRENGTH_MAP.get(s.get('type', ''), 0) for s in visible)
+    # Чтобы одиночный КРПЛ (сила 12) не обходил 2КР (ранг 18), капим.
+    # Минимальный ранг в таблице = 1 (самый слабый), так что raw сила
+    # НЕ ДОЛЖНА давать преимущество над известными комбинациями.
+    # Возвращаем raw но с оговоркой: он не должен превышать
+    # ранги известных групп. Ограничиваем raw значением 10 (ниже одиночного Л).
+    return min(raw, 9)
+
+# Цветовая система для групп:
+#   зелёный (green)  — можно объединять только с зелёными
+#   синий  (blue)    — можно объединять только с синими
+#   красный (red)    — можно объединять только с красными
+#   серый  (gray)    — нельзя включать в группу (индивидуальный корабль)
+SHIP_COLORS: Dict[str, str] = {
+    # Зелёные
+    'СТ': 'green',
+    'ТК': 'green',
+    'ТР': 'green',
+    'Ф': 'green',
+    # Синие
+    'ЭС': 'blue',
+    'ПЛ': 'blue',
+    'Л': 'blue',
+    # Красные
+    'КР': 'red',
+    'БДК': 'red',
+    'А': 'red',
+    # Серый (индивидуальный, нельзя в группу)
+    'КРПЛ': 'gray',
+}
+
+# Типы, которые могут входить в группы (есть цвет з/син/кр)
+GROUPABLE_TYPES: set = {'СТ', 'ТК', 'ТР', 'ЭС', 'Ф', 'ПЛ', 'Л', 'КР', 'БДК', 'А'}
+# Индивидуальные типы (не могут быть в группе)
+INDIVIDUAL_TYPES: set = {'С', 'ТН', 'М', 'СМ', 'Т', 'КРПЛ', 'АБ', 'ВМБ'}
 
 # =============================================================================
 # ЛОГИРОВАНИЕ
@@ -108,7 +197,19 @@ logger = configure_logging()
 # ПОДКЛЮЧЕНИЕ К БД И МОДЕЛИ PEEWEE
 # =============================================================================
 
-db = SqliteDatabase(DATABASE, pragmas={'foreign_keys': 1})
+# timeout — ждать блокировки БД до 30с вместо мгновенной ошибки "database is locked"
+# при конкурентных записях из потоков gthread. WAL — быстрые конкурентные
+# чтения+запись без взаимной блокировки (нужен для realtime под 1 воркером gthread).
+db = SqliteDatabase(
+    DATABASE,
+    timeout=30,
+    pragmas={
+        'foreign_keys': 1,
+        'journal_mode': 'wal',
+        'busy_timeout': 30000,
+        'synchronous': 1,
+    }
+)
 
 
 class BaseModel(Model):
@@ -283,9 +384,8 @@ def is_movable(ship: Dict[str, Any], battle_data: Optional[Dict[str, Any]] = Non
         if battle_data and user_id is not None:
             return _is_near_carrier(battle_data, user_id, ship, 'А')
         return False
-    elif ship_type == 'М':  # Мина - может двигаться рядом с эсминцем
-        if battle_data and user_id is not None:
-            return _is_near_carrier(battle_data, user_id, ship, 'ЭС')
+    elif ship_type == 'М':  # Мина - НЕ может двигаться самостоятельно.
+        # Она не является управляемой фишкой и не имеет movement handler.
         return False
     
     return True
@@ -304,6 +404,31 @@ def _is_near_carrier(battle_data: Dict[str, Any], user_id: int, ship: Dict[str, 
             # Рядом (в одной из 8 соседних клеток, включая диагональ)
             if max(dx, dy) == 1 and not (dx == 0 and dy == 0):
                 return True
+    return False
+
+
+def _is_special_unit_attack_position(ship: Dict[str, Any], battle_data: Dict[str, Any], owner_id: int, carrier_type: str, game: Any) -> bool:
+    """Проверяет, стоит ли спец-юнит строго впереди своего носителя."""
+    my_ships = battle_data.get('positions', {}).get(str(owner_id), [])
+    owner_is_p1 = owner_id == game.player1_id
+    ship_x, ship_y = ship.get('x'), ship.get('y')
+
+    for carrier in my_ships:
+        if not carrier.get('alive', True) or carrier.get('type') != carrier_type:
+            continue
+
+        dx = ship_x - carrier.get('x')
+        dy = ship_y - carrier.get('y')
+        if abs(dx) + abs(dy) != 1:
+            continue
+
+        # В атакующей позиции спец-юнит находится по прямой впереди носителя.
+        if dx == 0:
+            if owner_is_p1 and dy == 1:
+                return True
+            if not owner_is_p1 and dy == -1:
+                return True
+
     return False
 
 
@@ -332,7 +457,7 @@ def resolve_special_interaction(attacker_type: str, defender_type: str) -> str:
         return 'defender_attacker_loses_turn' if defender_type == 'ТР' else 'both'
     if defender_type == 'СМ' or attacker_type == 'СМ':
         return 'both'
-    if attacker_type == 'Т' or defender_type == 'Т':
+    if attacker_type == 'Т':
         return 'both'
     if attacker_type == 'АБ' or defender_type == 'АБ':
         return 'special_explosion'
@@ -400,6 +525,8 @@ def generate_battleship_field(player_zone: str = 'bottom') -> List[Dict[str, Any
 
 def ensure_61_ships(original_ships: List[Dict[str, Any]], player_zone: str = 'bottom') -> List[Dict[str, Any]]:
     valid_rows = set(range(0, 5)) if player_zone == 'top' else set(range(10, ROWS))
+    
+    logger.info(f"ensure_61_ships: zone={player_zone}, valid_rows={valid_rows}, ROWS={ROWS}")
 
     filtered = []
     seen_positions = set()
@@ -456,20 +583,47 @@ def ensure_61_ships(original_ships: List[Dict[str, Any]], player_zone: str = 'bo
                 next_id += 1
                 break
 
+    logger.info(f"ensure_61_ships result: {len(result)} ships, first few: {result[:3] if result else []}")
     return result[:61]
 
 
+def get_ship_color(ship_type: str) -> Optional[str]:
+    """Возвращает цвет корабля: 'green', 'blue', 'red', 'gray' или None для внесистемных."""
+    return SHIP_COLORS.get(ship_type)
+
+
 def can_ships_be_grouped(ship_types: List[str]) -> Tuple[bool, str]:
+    """Проверяет, можно ли объединить указанные типы кораблей в группу.
+    
+    Правила:
+    - Корабли серого цвета (КРПЛ) и индивидуальные типы нельзя объединять
+    - Все корабли в группе должны быть одного цвета (зелёные/синие/красные)
+    - Группа может состоять максимум из 3 кораблей
+    """
+    if not ship_types:
+        return False, 'Не указаны типы кораблей'
+    
     for ship_type in ship_types:
         if ship_type in INDIVIDUAL_TYPES:
             return False, f'Корабль типа {ship_type} не может быть объединен в группу'
         if ship_type not in GROUPABLE_TYPES:
             return False, f'Неизвестный тип корабля: {ship_type}'
+    
+    # Проверка: все корабли должны быть одного цвета
+    colors = set()
+    for ship_type in ship_types:
+        color = get_ship_color(ship_type)
+        colors.add(color)
+    
+    if len(colors) > 1:
+        return False, f'Нельзя объединять корабли разных цветов в одну группу'
+    
+    if len(colors) == 1 and list(colors)[0] == 'gray':
+        return False, f'Корабли серого цвета (КРПЛ) нельзя объединять в группы'
 
-    if len(set(ship_types)) > 1:
-        return False, f'Группа может состоять только из кораблей одного типа'
+    # Ограничение по количеству
     if len(ship_types) > 3:
-        return False, f'Группа может состоять максимум из 3 кораблей одного типа'
+        return False, f'Группа может состоять максимум из 3 кораблей'
 
     return True, 'OK'
 
@@ -572,12 +726,332 @@ def _order_group_ships_for_poker(battle_data: Dict[str, Any], group_id: str, shi
         ordered_ids = group.get('ships') or []
         by_id = {s.get('id'): s for s in ships}
         ordered = [by_id.get(i) for i in ordered_ids if i in by_id]
-        # Append any missing ships deterministically
-        missing = [s for s in ships if s not in ordered]
+        # Append any missing ships deterministically (compare by id, not by object)
+        ordered_ids_set = set(i for i in ordered_ids if i in by_id)
+        missing = [s for s in ships if s.get('id') not in ordered_ids_set]
         ordered.extend(sorted(missing, key=lambda s: int(s.get('id', 0))))
         return [s for s in ordered if s]
     except Exception:
         return sorted(ships, key=lambda s: int(s.get('id', 0)))
+
+
+def _sort_ships_by_distance_to_ship(ships: List[Dict[str, Any]], reference_ship: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    if not reference_ship:
+        return ships
+    try:
+        ref_x = int(reference_ship.get('x'))
+        ref_y = int(reference_ship.get('y'))
+    except Exception:
+        return ships
+
+    def sort_key(ship: Dict[str, Any]) -> Tuple[int, int]:
+        try:
+            x = int(ship.get('x'))
+            y = int(ship.get('y'))
+        except Exception:
+            return (10**9, int(ship.get('id', 0)))
+        return (abs(x - ref_x) + abs(y - ref_y), int(ship.get('id', 0)))
+
+    return sorted(ships, key=sort_key)
+
+
+def cleanup_dead_ships_from_groups(battle_data: Dict[str, Any], user_id: int) -> None:
+    """Очищает мёртвых кораблей из групп пользователя. НЕ переформирует группы."""
+    try:
+        if not battle_data:
+            return
+        
+        my_ships = battle_data.get('positions', {}).get(str(user_id), []) or []
+        existing_groups = battle_data.get('groups', {}) or {}
+        
+        for gid in list(existing_groups.keys()):
+            group = existing_groups[gid]
+            group_creator = group.get('created_by')
+            
+            # Проверяем, что это НАША группа
+            group_ships = group.get('ships') or []
+            ships_in_our_positions = [sid for sid in group_ships if any(s.get('id') == sid for s in my_ships)]
+            
+            # Пропускаем группы других игроков
+            if len(ships_in_our_positions) == 0:
+                continue
+            
+            # Очищаем только мёртвых кораблей
+            alive_ids = [sid for sid in group_ships if any(s.get('id') == sid and s.get('alive', True) for s in my_ships)]
+            
+            if not alive_ids:
+                # Группа пуста - удаляем
+                del existing_groups[gid]
+                for s in my_ships:
+                    if s.get('group_id') == gid:
+                        del s['group_id']
+            else:
+                # Обновляем только живые корабли в группе
+                group['ships'] = alive_ids
+    except Exception as e:
+        logger.warning(f'cleanup_dead_ships_from_groups error: {e}')
+
+
+def _create_auto_group_for_ships(battle_data: Dict[str, Any], user_id: int, ship_objs: List[Dict[str, Any]]) -> Optional[str]:
+    if not ship_objs or len(ship_objs) < 2:
+        return None
+    if 'groups' not in battle_data or battle_data.get('groups') is None:
+        battle_data['groups'] = {}
+
+    group_id = f"auto_{int(time.time())}_{random.randint(1000, 9999)}"
+    ship_ids = [s.get('id') for s in ship_objs if s.get('id') is not None]
+    total_strength = sum(get_ship_strength(s.get('type', '')) for s in ship_objs)
+
+    for ship in ship_objs:
+        ship['group_id'] = group_id
+
+    battle_data['groups'][group_id] = {
+        'id': group_id,
+        'ships': ship_ids,
+        'total_strength': total_strength,
+        'leader_id': ship_ids[0] if ship_ids else None,
+        'created_by': user_id,
+        'ship_type': ship_objs[0].get('type', '') if ship_objs else '',
+        'ship_count': len(ship_objs),
+        'is_auto': True,
+    }
+    return group_id
+
+
+def _find_best_auto_group_for_attacker(battle_data: Dict[str, Any], user_id: int, attacker: Dict[str, Any]) -> List[Dict[str, Any]]:
+    if not attacker or not attacker.get('alive', True) or attacker.get('type') not in GROUPABLE_TYPES:
+        return []
+    if attacker.get('group_id'):
+        return []
+
+    my_ships = battle_data.get('positions', {}).get(str(user_id), []) or []
+    attacker_color = get_ship_color(attacker.get('type'))
+    if attacker_color == 'gray':
+        return []
+
+    candidates = [
+        s for s in my_ships
+        if s.get('alive', True)
+        and s.get('type') in GROUPABLE_TYPES
+        and get_ship_color(s.get('type')) == attacker_color
+        and s.get('id') != attacker.get('id')
+        and not s.get('group_id')
+    ]
+
+    adjacent = [s for s in candidates if abs(s['x'] - attacker['x']) + abs(s['y'] - attacker['y']) == 1]
+    if not adjacent:
+        return []
+
+    def is_linear_group(ships):
+        if len(ships) < 3:
+            return False
+        xs = sorted(s['x'] for s in ships)
+        ys = sorted(s['y'] for s in ships)
+        x_span = xs[-1] - xs[0]
+        y_span = ys[-1] - ys[0]
+        return (x_span == 2 and y_span == 0) or (x_span == 0 and y_span == 2)
+
+    # Соберем ВСЕ возможные тройки и отсортируем по приоритету
+    all_triplets = []
+    for i in range(len(candidates)):
+        for j in range(i + 1, len(candidates)):
+            candidate = [attacker, candidates[i], candidates[j]]
+            if are_ships_adjacent(candidate):
+                is_linear = is_linear_group(candidate)
+                strength = sum(get_ship_strength(s.get('type', '')) for s in candidate)
+                # Приоритет: линейные > нелинейные
+                priority = 2 if is_linear else 1
+                all_triplets.append({
+                    'group': candidate,
+                    'strength': strength,
+                    'priority': priority,
+                    'is_linear': is_linear
+                })
+    
+    # Сортируем по приоритету (линейные первыми), затем по силе
+    all_triplets.sort(key=lambda x: (-x['priority'], -x['strength']))
+    
+    # Выбираем лучшую тройку
+    if all_triplets:
+        best_group = all_triplets[0]['group']
+        logger.info(f"Auto-group selected: linear={all_triplets[0]['is_linear']}, strength={all_triplets[0]['strength']}")
+        return best_group
+
+    # Если не нашли тройку, ищем пару
+    best_pair = []
+    best_pair_strength = 0
+    for ship in adjacent:
+        candidate = [attacker, ship]
+        if are_ships_adjacent(candidate):
+            strength = sum(get_ship_strength(s.get('type', '')) for s in candidate)
+            if strength > best_pair_strength:
+                best_pair = candidate
+                best_pair_strength = strength
+
+    return best_pair if len(best_pair) >= 2 else []
+
+
+def recompute_auto_groups_for_user(battle_data: Dict[str, Any], user_id: int) -> bool:
+    """Переформирует группы текущего пользователя: очищает автоматические, сохраняет ручные."""
+    changed = False
+    try:
+        if not battle_data:
+            return False
+
+        if 'groups' not in battle_data or battle_data.get('groups') is None:
+            battle_data['groups'] = {}
+        my_ships = battle_data.get('positions', {}).get(str(user_id), []) or []
+        existing_groups = battle_data['groups']
+
+        # Удаляем stale group_id, если группа уже удалена из данных
+        known_group_ids = set(existing_groups.keys())
+        for ship in my_ships:
+            if ship.get('group_id') and ship['group_id'] not in known_group_ids:
+                del ship['group_id']
+                changed = True
+
+        logger.info(f'recompute_auto_groups_for_user: user_id={user_id}, groups_count={len(existing_groups)}, ships_count={len(my_ships)}')
+
+        # ШАГ 1: Полностью удаляем ВСЕ автоматические группы (is_auto == True)
+        # Это гарантирует, что после хода группы будут полностью перестроены
+        # из текущих позиций кораблей.
+        # Ручные группы (без is_auto или is_auto == False) сохраняются нетронутыми.
+        auto_groups_to_remove = []
+        for gid, group in list(existing_groups.items()):
+            # Удаляем только auto-группы (помечены is_auto=True)
+            if not group.get('is_auto', False):
+                continue  # это ручная группа, не трогаем
+            
+            # Проверяем, есть ли корабли этой группы у данного игрока
+            group_ships = group.get('ships') or []
+            ships_in_our_positions = [sid for sid in group_ships if any(s.get('id') == sid for s in my_ships)]
+            if len(ships_in_our_positions) == 0:
+                continue  # группа другого игрока
+            
+            auto_groups_to_remove.append(gid)
+        
+        for gid in auto_groups_to_remove:
+            logger.info(f'Removing auto group {gid} for full recompute')
+            del existing_groups[gid]
+            for s in my_ships:
+                if s.get('group_id') == gid:
+                    del s['group_id']
+                    changed = True
+
+        # ШАГ 2: Очищаем мёртвые корабли из ручных групп
+        for gid in list(existing_groups.keys()):
+            group = existing_groups[gid]
+            group_ships = group.get('ships') or []
+            ships_in_our_positions = [sid for sid in group_ships if any(s.get('id') == sid for s in my_ships)]
+
+            if len(ships_in_our_positions) == 0:
+                continue
+
+            alive_ids = [sid for sid in group_ships if any(s.get('id') == sid and s.get('alive', True) for s in my_ships)]
+            if alive_ids != group_ships:
+                changed = True
+            if not alive_ids:
+                del existing_groups[gid]
+                for s in my_ships:
+                    if s.get('group_id') == gid:
+                        del s['group_id']
+                        changed = True
+            else:
+                group['ships'] = alive_ids
+
+        # ШАГ 3: Создаём новые автоматические группы из кораблей без group_id
+        eligible = [
+            s for s in my_ships
+            if s.get('alive', True) and not s.get('group_id') and s.get('type') in GROUPABLE_TYPES
+        ]
+        if not eligible:
+            return changed
+
+        color_groups = {}
+        for ship in eligible:
+            color = get_ship_color(ship.get('type'))
+            if color not in color_groups:
+                color_groups[color] = []
+            color_groups[color].append(ship)
+
+        new_groups = []
+        used = set()
+
+        for color, ships in color_groups.items():
+            if color == 'gray' or len(ships) < 2:
+                continue
+            ships.sort(key=lambda s: (s['y'], s['x']))
+
+            # Сначала соберем ВСЕ возможные тройки и отсортируем по приоритету
+            all_triplets = []
+            for i in range(len(ships)):
+                for j in range(i + 1, len(ships)):
+                    for k in range(j + 1, len(ships)):
+                        trio = [ships[i], ships[j], ships[k]]
+                        if are_ships_adjacent(trio):
+                            # Определяем тип группы
+                            xs = sorted(s['x'] for s in trio)
+                            ys = sorted(s['y'] for s in trio)
+                            x_span = xs[-1] - xs[0]
+                            y_span = ys[-1] - ys[0]
+                            is_linear = (x_span == 2 and y_span == 0) or (x_span == 0 and y_span == 2)
+                            is_l_shape = x_span == 1 and y_span == 1
+                            
+                            # Приоритет: линейные > L-образные
+                            priority = 2 if is_linear else (1 if is_l_shape else 0)
+                            all_triplets.append({
+                                'ships': trio,
+                                'priority': priority,
+                                'is_linear': is_linear
+                            })
+            
+            # Сортируем по приоритету (линейные первыми)
+            all_triplets.sort(key=lambda x: (-x['priority']))
+            
+            # Создаем группы по приоритету
+            for triplet in all_triplets:
+                ship_ids = [s['id'] for s in triplet['ships']]
+                if all(sid not in used for sid in ship_ids):
+                    new_groups.append(ship_ids)
+                    used.update(ship_ids)
+                    logger.info(f"Auto-created group: linear={triplet['is_linear']}, ships={ship_ids}")
+
+            remaining = [s for s in ships if s.get('id') not in used]
+            for i in range(len(remaining)):
+                if remaining[i].get('id') in used:
+                    continue
+                for j in range(i + 1, len(remaining)):
+                    if remaining[j].get('id') in used:
+                        continue
+                    if abs(remaining[i]['x'] - remaining[j]['x']) + abs(remaining[i]['y'] - remaining[j]['y']) == 1:
+                        new_groups.append([remaining[i]['id'], remaining[j]['id']])
+                        used.update([remaining[i]['id'], remaining[j]['id']])
+                        break
+
+        if not new_groups:
+            return changed
+
+        for ship_ids in new_groups:
+            gid = f"auto_{int(time.time())}_{random.randint(1000, 9999)}"
+            ships_objs = [s for s in eligible if s.get('id') in ship_ids]
+            total = sum(get_ship_strength(s.get('type')) for s in ships_objs)
+            for s in ships_objs:
+                s['group_id'] = gid
+            existing_groups[gid] = {
+                'id': gid,
+                'ships': ship_ids,
+                'total_strength': total,
+                'leader_id': ship_ids[0],
+                'created_by': user_id,
+                'ship_type': ships_objs[0].get('type') if ships_objs else '',
+                'ship_count': len(ships_objs),
+                'is_auto': True,
+            }
+            changed = True
+    except Exception as e:
+        logger.warning(f'recompute_auto_groups_for_user error: {e}')
+    return changed
+
 
 
 def resolve_poker_group_battle(
@@ -606,23 +1080,20 @@ def resolve_poker_group_battle(
     a_revealed_n = min(1, len(a_ordered))
     d_revealed_n = 0
 
-    def strength(ss: List[Dict[str, Any]]) -> int:
-        return sum(get_ship_strength(s.get('type', '')) for s in ss)
-
     # Defender responds first
     while True:
-        a_strength = strength(a_ordered[:a_revealed_n])
+        a_strength = _poker_strength(a_ordered, a_revealed_n)
 
-        while d_revealed_n < len(d_ordered) and strength(d_ordered[:d_revealed_n]) < a_strength:
+        while d_revealed_n < len(d_ordered) and _poker_strength(d_ordered, d_revealed_n) < a_strength:
             d_revealed_n += 1
 
-        d_strength = strength(d_ordered[:d_revealed_n])
+        d_strength = _poker_strength(d_ordered, d_revealed_n)
 
         if d_strength > a_strength:
             # Attacker must respond
-            while a_revealed_n < len(a_ordered) and strength(a_ordered[:a_revealed_n]) < d_strength:
+            while a_revealed_n < len(a_ordered) and _poker_strength(a_ordered, a_revealed_n) < d_strength:
                 a_revealed_n += 1
-            a_strength = strength(a_ordered[:a_revealed_n])
+            a_strength = _poker_strength(a_ordered, a_revealed_n)
             if a_strength > d_strength:
                 continue
             if a_strength == d_strength:
@@ -651,8 +1122,8 @@ def resolve_poker_group_battle(
             continue
         break
 
-    a_strength = strength(a_ordered[:a_revealed_n])
-    d_strength = strength(d_ordered[:d_revealed_n])
+    a_strength = _poker_strength(a_ordered, a_revealed_n)
+    d_strength = _poker_strength(d_ordered, d_revealed_n)
 
     attacker_destroyed = False
     defender_destroyed = False
@@ -682,12 +1153,226 @@ def resolve_poker_group_battle(
 
 
 def _poker_strength(ships: List[Dict[str, Any]], revealed_n: int) -> int:
-    return sum(get_ship_strength(s.get('type', '')) for s in (ships or [])[:max(0, revealed_n)])
+    """Возвращает ранг в групповой таблице для первых revealed_n кораблей по позиции."""
+    if not ships or revealed_n <= 0:
+        return 0
+    # Берём первые revealed_n кораблей по позиции (не фильтруем по revealed=True)
+    visible = ships[:max(0, revealed_n)]
+    types = tuple(sorted(s.get('type', '') for s in visible))
+    rank = GROUP_RANK.get(types)
+    if rank is not None:
+        return rank
+    # Фолбэк: если комбинация не в таблице, используем сумму сил
+    raw = sum(SHIP_STRENGTH_MAP.get(s.get('type', ''), 0) for s in visible)
+    return min(raw, 9)
 
 
 def _ensure_pending_reveals_marked(ships: List[Dict[str, Any]], revealed_n: int) -> None:
     for s in (ships or [])[:max(0, revealed_n)]:
         s['revealed'] = True
+
+
+def _get_actually_revealed_ships(ships: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Возвращает корабли, которые реально раскрыты (revealed=True), в порядке их раскрытия."""
+    return [s for s in (ships or []) if s.get('revealed', False)]
+
+
+def _reveal_pending_combat_ships_in_order(pending: Dict[str, Any], battle_data: Dict[str, Any], role: str, count: int = 1, selected_ids: Optional[List[Any]] = None) -> List[int]:
+    """Reveal the next N pending combat ships for the given role in pending order.
+    
+    If selected_ids is provided (branching mode), those specific ships are revealed
+    regardless of their position in the ordered list. Used for T-shape branching when
+    defender picks which 2 of 3 hidden chips to form their group.
+    """
+    if role == 'attacker':
+        player_id = pending.get('attacker_player_id')
+        ship_ids = pending.get('attacker_ship_ids') or []
+        revealed_key = 'attacker_revealed_ids'
+        revealed_n_key = 'attacker_revealed_n'
+    else:
+        player_id = pending.get('defender_player_id')
+        ship_ids = pending.get('defender_ship_ids') or []
+        revealed_key = 'defender_revealed_ids'
+        revealed_n_key = 'defender_revealed_n'
+
+    if revealed_key not in pending:
+        pending[revealed_key] = []
+
+    already_revealed = set(pending.get(revealed_key) or [])
+
+    # Branching mode: reveal specific selected ships instead of first N in order
+    if selected_ids:
+        # Reorder ship_ids so selected ones come first among the unrevealed
+        # (after already-revealed ones at the beginning)
+        already_revealed_list = [sid for sid in ship_ids if sid in already_revealed]
+        selected_valid = [sid for sid in selected_ids if sid in ship_ids and sid not in already_revealed]
+        remaining = [sid for sid in ship_ids if sid not in already_revealed and sid not in selected_valid]
+
+        # Reorder ship_ids: already_revealed + newly_selected + rest
+        if role == 'attacker':
+            pending['attacker_ship_ids'] = already_revealed_list + selected_valid + remaining
+        else:
+            pending['defender_ship_ids'] = already_revealed_list + selected_valid + remaining
+
+        new_ids = selected_valid
+        pending[revealed_key].extend(new_ids)
+        pending[revealed_n_key] = len(pending[revealed_key])
+
+        # Mark selected branching as chosen
+        if role == 'attacker':
+            pending['attacker_branching_selected_ids'] = list(set(pending.get('attacker_branching_selected_ids') or []) | set(new_ids))
+        else:
+            pending['branching_selected_ids'] = list(set(pending.get('branching_selected_ids') or []) | set(new_ids))
+
+        ships = battle_data.get('positions', {}).get(str(player_id), []) or []
+        for ship in ships:
+            if ship.get('id') in new_ids:
+                ship['revealed'] = True
+        return new_ids
+
+    remaining = [sid for sid in ship_ids if sid not in already_revealed]
+    if not remaining:
+        return []
+
+    reveal_count = min(max(1, count), len(remaining))
+    new_ids = remaining[:reveal_count]
+    pending[revealed_key].extend(new_ids)
+    pending[revealed_n_key] = len(pending[revealed_key])
+
+    ships = battle_data.get('positions', {}).get(str(player_id), []) or []
+    for ship in ships:
+        if ship.get('id') in new_ids:
+            ship['revealed'] = True
+
+    return new_ids
+
+
+def _get_pending_combat_ships(pending: Dict[str, Any], battle_data: Dict[str, Any], role: str) -> List[Dict[str, Any]]:
+    player_id = pending.get('attacker_player_id') if role == 'attacker' else pending.get('defender_player_id')
+    ship_ids = (pending.get('attacker_ship_ids') or []) if role == 'attacker' else (pending.get('defender_ship_ids') or [])
+    ships = battle_data.get('positions', {}).get(str(player_id), []) or []
+    ship_by_id = {str(ship.get('id')): ship for ship in ships if ship.get('alive', True)}
+    return [ship_by_id[str(sid)] for sid in ship_ids if str(sid) in ship_by_id]
+
+
+def _is_adjacent(ship_a: Dict[str, Any], ship_b: Dict[str, Any]) -> bool:
+    return ship_a is not None and ship_b is not None and abs(int(ship_a.get('x', 0)) - int(ship_b.get('x', 0))) + abs(int(ship_a.get('y', 0)) - int(ship_b.get('y', 0))) == 1
+
+
+def _validate_pending_combat_reveal_selection(pending: Dict[str, Any], battle_data: Dict[str, Any], role: str, selected_ship_ids: List[Any]) -> bool:
+    """Validates that selected ships for reveal are adjacent to already-revealed ships or attacking ship.
+    
+    Rules:
+    1. If no ships selected yet (empty list), return True (valid)
+    2. Selected ships must be unrevealed (from the same role's group)
+    3. Selected ships must be adjacent to:
+       - For defender: any revealed ship in their group, OR the attacking ship from attacker's group
+       - For attacker: any revealed ship in their group, OR the defending ship(s) from defender's group
+    4. If multiple ships selected, they must form a connected path through revealed/selected ships
+    5. Branching constraint: In T-shape scenarios where multiple groups can be formed, 
+       limit selection to prevent choosing all branching options (max 2 additional pieces)
+    """
+    if not selected_ship_ids:
+        return True
+
+    my_ships = _get_pending_combat_ships(pending, battle_data, role)
+    hidden_ships = [ship for ship in my_ships if not ship.get('revealed', False)]
+    hidden_by_id = {str(ship.get('id')): ship for ship in hidden_ships}
+    selected_ships = [hidden_by_id.get(str(sid)) for sid in selected_ship_ids]
+    
+    # All selected ships must exist and be unrevealed
+    if len(selected_ships) != len(selected_ship_ids) or any(ship is None for ship in selected_ships):
+        return False
+
+    # Branching constraint: If there are multiple hidden ships in the group (branching scenario),
+    # limit selection to prevent choosing all options. This forces strategic group choice.
+    # Get ships that are already revealed in our group
+    revealed_in_my_group = [ship for ship in my_ships if ship.get('revealed', False)]
+    
+    # Get opponent's revealed ships
+    opponent_role = 'defender' if role == 'attacker' else 'attacker'
+    opponent_ships = _get_pending_combat_ships(pending, battle_data, opponent_role)
+    revealed_in_opponent_group = [ship for ship in opponent_ships if ship.get('revealed', False)]
+    
+    # All revealed ships (ours + opponent's) that we can be adjacent to
+    all_revealed_ships = revealed_in_my_group + revealed_in_opponent_group
+    
+    if not all_revealed_ships:
+        # No ships revealed yet at all - can't select anything
+        return False
+
+    # Selection limit: Can select max 2 additional ships (1 already revealed by CD)
+    # Total revealed ships in group cannot exceed 3
+    revealed_count = len(revealed_in_my_group)
+    if revealed_count + len(selected_ships) > 3:
+        return False
+
+    # Check if selected ships are adjacent to revealed ships
+    adjacent_to_revealed = [any(_is_adjacent(ship, revealed) for revealed in all_revealed_ships) for ship in selected_ships]
+    
+    if len(selected_ships) == 1:
+        # Single ship must be adjacent to at least one revealed ship
+        return adjacent_to_revealed[0]
+
+    # Multiple ships selected
+    if all(adjacent_to_revealed):
+        # All selected ships are adjacent to revealed - valid
+        return True
+
+    if not any(adjacent_to_revealed):
+        # None adjacent to revealed - check if they form a chain
+        return False
+
+    # Some adjacent to revealed, some not - check if they form a connected path
+    # through each other and revealed ships
+    return all(any(_is_adjacent(ship, other) or any(_is_adjacent(ship, r) for r in all_revealed_ships) 
+                   for other in selected_ships if other is not ship) 
+               for ship in selected_ships)
+
+
+def _resolve_delayed_finish_if_ready(battle_data: Dict[str, Any], game: Game, battle: BattleState) -> Optional[Dict[str, Any]]:
+    pending = battle_data.get('pending_combat') or {}
+    if not pending:
+        return None
+
+    now = int(time.time())
+
+    # ГАРАНТИРОВАННЫЙ TIMEOUT: если бой (покер) длится дольше 5 минут,
+    # принудительно завершаем его по текущим раскрытым силам.
+    # Это предотвращает бесконечное зависание групповой атаки,
+    # если один из игроков не отвечает.
+    started_at = int(pending.get('started_at') or 0)
+    if started_at and now - started_at > 300:
+        logger.warning(f'Pending combat timeout (5 min) for game {game.id}, force resolving')
+        return _resolve_pending_combat(battle_data, game, battle)
+
+    if not pending.get('finish_requested_at'):
+        return None
+
+    finish_requested_at = int(pending.get('finish_requested_at') or 0)
+    finish_delay = int(pending.get('finish_delay_seconds') or 2)
+    if now < finish_requested_at + finish_delay:
+        return None
+
+    initiator_id = pending.get('finish_initiator_id')
+    battle_info = _resolve_pending_combat(battle_data, game, battle)
+
+    if battle.status != 'finished' and game.status != 'finished':
+        opponent_id = get_opponent_id(game, initiator_id or pending.get('attacker_player_id'))
+        if opponent_id:
+            battle.current_turn_player_id = opponent_id
+            battle.move_start_time = int(time.time())
+            battle.status = 'TURN_P2' if battle.current_turn_player_id == game.player2_id else 'TURN_P1'
+            battle_data['move_timer'] = 30
+            timer = GameTimer.get_or_none(GameTimer.game_id == game.id)
+            if timer:
+                timer.current_turn_player_id = battle.current_turn_player_id
+                timer.current_turn_start_time = battle.move_start_time
+                timer.save()
+
+    battle.positions = json.dumps(battle_data)
+    battle.save()
+    return battle_info
 
 
 def _resolve_pending_combat(battle_data: Dict[str, Any], game: Game, battle: BattleState) -> Dict[str, Any]:
@@ -720,17 +1405,31 @@ def _resolve_pending_combat(battle_data: Dict[str, Any], game: Game, battle: Bat
     elif d_strength > a_strength:
         attacker_destroyed = True
     else:
+        # При равных силах — взаимное уничтожение раскрытых кораблей
         attacker_destroyed = True
         defender_destroyed = True
 
+    # При завершении боя уничтожаем только РАСКРЫТЫЕ корабли проигравшей стороны (или обеих при равных)
+    # Определяем какие корабли реально раскрыты (по revealed=True), а не по позиции
+    a_revealed_ships = [s for s in a_ordered if s.get('revealed', False)]
+    d_revealed_ships = [s for s in d_ordered if s.get('revealed', False)]
     if attacker_destroyed:
-        for s in a_ordered:
+        for s in a_revealed_ships:
             s['alive'] = False
             s['revealed'] = True
     if defender_destroyed:
-        for s in d_ordered:
+        for s in d_revealed_ships:
             s['alive'] = False
             s['revealed'] = True
+
+    # HIDE surviving ships that were revealed during combat
+    # Dead ships remain revealed, but survivors are hidden again
+    for s in a_ordered:
+        if s.get('alive', True) and s.get('revealed', False):
+            s['revealed'] = False
+    for s in d_ordered:
+        if s.get('alive', True) and s.get('revealed', False):
+            s['revealed'] = False
 
     # Clear pending combat
     battle_data.pop('pending_combat', None)
@@ -758,47 +1457,10 @@ def _resolve_pending_combat(battle_data: Dict[str, Any], game: Game, battle: Bat
 
 
 def _advance_poker_turn(pending: Dict[str, Any], battle_data: Dict[str, Any]) -> None:
-    """Advance which side should act next, following the "poker" rule.
-
-    Defender responds until its strength >= attacker; if defender exceeds, attacker must respond, etc.
-    """
-    attacker_player_id = pending.get('attacker_player_id')
-    defender_player_id = pending.get('defender_player_id')
-    attacker_ship_ids = pending.get('attacker_ship_ids') or []
-    defender_ship_ids = pending.get('defender_ship_ids') or []
-    a_revealed_n = int(pending.get('attacker_revealed_n') or 0)
-    d_revealed_n = int(pending.get('defender_revealed_n') or 0)
-
-    a_ships_all = battle_data.get('positions', {}).get(str(attacker_player_id), []) or []
-    d_ships_all = battle_data.get('positions', {}).get(str(defender_player_id), []) or []
-    a_by_id = {s.get('id'): s for s in a_ships_all if s.get('alive', True)}
-    d_by_id = {s.get('id'): s for s in d_ships_all if s.get('alive', True)}
-    a_ordered = [a_by_id.get(i) for i in attacker_ship_ids if i in a_by_id]
-    d_ordered = [d_by_id.get(i) for i in defender_ship_ids if i in d_by_id]
-    a_ordered = [s for s in a_ordered if s]
-    d_ordered = [s for s in d_ordered if s]
-
-    a_strength = _poker_strength(a_ordered, a_revealed_n)
-    d_strength = _poker_strength(d_ordered, d_revealed_n)
-
-    if d_strength < a_strength and d_revealed_n < len(d_ordered):
-        pending['next_actor'] = 'defender'
-        return
-    if d_strength > a_strength and a_revealed_n < len(a_ordered):
-        pending['next_actor'] = 'attacker'
-        return
-
-    # If equal, let defender try to exceed if it can; else attacker; else either (we keep defender)
-    if d_strength == a_strength:
-        if d_revealed_n < len(d_ordered):
-            pending['next_actor'] = 'defender'
-            return
-        if a_revealed_n < len(a_ordered):
-            pending['next_actor'] = 'attacker'
-            return
-
-    # No one can improve: keep next_actor as-is
-    pending['next_actor'] = pending.get('next_actor') or 'defender'
+    """Advance which side should act next. After each reveal, turn passes to the other side."""
+    current_actor = pending.get('next_actor') or 'attacker'
+    # Просто чередуем: если был атакующий, теперь защитник, и наоборот
+    pending['next_actor'] = 'defender' if current_actor == 'attacker' else 'attacker'
 
 
 def get_opponent_id(game: Game, user_id: int) -> Optional[int]:
@@ -854,6 +1516,67 @@ def cleanup_offline_users() -> None:
     PlayerSearch.delete().where(PlayerSearch.created_at <= datetime.now().timestamp() - 600).execute()
 
 
+def cleanup_stale_games() -> int:
+    """Удаляет брошенные игры (waiting older than 15min, active setup > 30min no progress).
+    Returns count of cleaned games."""
+    now = int(time.time())
+    cleaned = 0
+
+    # 1. Удаляем игры-ожидания старше 15 минут где так и не зашёл второй игрок
+    stale_waiting = Game.select().where(
+        (Game.status == 'waiting') &
+        (Game.player2_id.is_null()) &
+        (Game.created_at <= datetime.now().timestamp() - 900)  # 15 минут
+    )
+    for g in stale_waiting:
+        _delete_game_cascade(g.id)
+        cleaned += 1
+        logger.info(f'🧹 Удалена брошенная waiting-игра {g.id} (invite: {g.invite_code})')
+
+    # 2. Удаляем активные игры где setup длится > 20 минут без завершения
+    active_setup_games = Game.select().where(
+        (Game.status == 'active') &
+        (Game.player2_id.is_not_null())
+    )
+    for g in active_setup_games:
+        timer = GameTimer.get_or_none(GameTimer.game_id == g.id)
+        if timer and timer.game_phase == 'setup':
+            elapsed = now - timer.setup_start_time
+            if elapsed > 1200:  # 20 минут на setup
+                # Проверяем, сделал ли кто-то готовность
+                p1_setup = SetupStatus.get_or_none(game_id=g.id, user_id=g.player1_id)
+                p2_setup = SetupStatus.get_or_none(game_id=g.id, user_id=g.player2_id)
+                if not (p1_setup and p1_setup.done) and not (p2_setup and p2_setup.done):
+                    # Никто не завершил setup за 20 минут — удаляем
+                    _delete_game_cascade(g.id)
+                    cleaned += 1
+                    logger.info(f'🧹 Удалена зависшая setup-игра {g.id}')
+
+    # 3. Удаляем пустые игры (оба игрока null - служебный мусор)
+    empty_games = Game.select().where(Game.player1_id.is_null() & Game.player2_id.is_null())
+    for g in empty_games:
+        _delete_game_cascade(g.id)
+        cleaned += 1
+        logger.info(f'🧹 Удалена пустая игра {g.id}')
+
+    return cleaned
+
+
+def _delete_game_cascade(game_id: int) -> None:
+    """Безопасное удаление игры и всех связанных записей."""
+    try:
+        GameTimer.delete().where(GameTimer.game_id == game_id).execute()
+        GamePause.delete().where(GamePause.game_id == game_id).execute()
+        SetupStatus.delete().where(SetupStatus.game_id == game_id).execute()
+        PlayerShips.delete().where(PlayerShips.game_id == game_id).execute()
+        BattleState.delete().where(BattleState.game_id == game_id).execute()
+        ChatMessage.delete().where(ChatMessage.game_id == game_id).execute()
+        GameInvite.delete().where(GameInvite.game_id == game_id).execute()
+        Game.delete().where(Game.id == game_id).execute()
+    except Exception as e:
+        logger.warning(f'Error during cascade delete for game {game_id}: {e}')
+
+
 def init_game_timer(game_id: int, player1_id: int, player2_id: Optional[int]) -> None:
     current_time = int(time.time())
     GameTimer.insert(
@@ -880,8 +1603,15 @@ def init_battle_state(game_id: int, player1_id: int, player2_id: int) -> bool:
         PlayerShips.replace(game_id=game_id, user_id=player1_id, ships=json.dumps(ships1)).execute()
         PlayerShips.replace(game_id=game_id, user_id=player2_id, ships=json.dumps(ships2)).execute()
     else:
-        ships1 = json.loads(p1_ships.ships)
-        ships2 = json.loads(p2_ships.ships)
+        # ensure_61_ships гарантирует ровно 61 фишку у каждого игрока в своей зоне.
+        # Если по какой-то причине у игрока пустой/неполный PlayerShips (например,
+        # нажал "Готов" без сохранения), добиваем расстановку автоматически, чтобы
+        # у ОБОИХ игроков бой стартовал с полным флотом и никто не завис в загрузке.
+        ships1 = ensure_61_ships(json.loads(p1_ships.ships), 'top')
+        ships2 = ensure_61_ships(json.loads(p2_ships.ships), 'bottom')
+        # Сохраняем добитую расстановку обратно (для консистентности с боем)
+        PlayerShips.replace(game_id=game_id, user_id=player1_id, ships=json.dumps(ships1)).execute()
+        PlayerShips.replace(game_id=game_id, user_id=player2_id, ships=json.dumps(ships2)).execute()
 
     battle_ships1 = [{
         'id': i, 'type': s['type'], 'x': s['x'], 'y': s['y'],
@@ -910,7 +1640,12 @@ def init_battle_state(game_id: int, player1_id: int, player2_id: int) -> bool:
         'killed_ships_p2': {},
         'move_timer': 30,
         'turn_move_points': 0,
-        'turn_actor_id': None
+        'turn_actor_id': None,
+        # ОБЩИЙ ТАЙМЕР МАТЧА (15 минут): источник истины на сервере.
+        # match_started_at — момент старта боя, accumulated_pause_time —
+        # суммарное время в паузах (матчевый таймер замирает во время паузы).
+        'match_started_at': now,
+        'accumulated_pause_time': 0
     }
 
     BattleState.replace(
@@ -936,8 +1671,53 @@ def init_battle_state(game_id: int, player1_id: int, player2_id: int) -> bool:
 
 
 # =============================================================================
+# MONKEY-PATCH: автоматическое WebSocket-вещание при каждом сохранении битвы
+# =============================================================================
+
+_original_battle_save = BattleState.save
+
+def _battle_save_with_emit(self: BattleState, *args: Any, **kwargs: Any) -> Any:
+    result = _original_battle_save(self, *args, **kwargs)
+    try:
+        if self.game_id and self.positions:
+            battle_data = json.loads(self.positions)
+            emit_game_state(self.game_id, battle_data)
+    except Exception as e:
+        logger.warning(f'WebSocket emit failed on save: {e}')
+    return result
+
+
+BattleState.save = _battle_save_with_emit
+
+# =============================================================================
 # ПРОВЕРКА ТАЙМЕРОВ (исправлена)
 # =============================================================================
+
+def _accumulate_pause_time(game_id: int, seconds: int) -> None:
+    """Добавляет фактически прошедшее время паузы в battle_data['accumulated_pause_time'].
+    Используется для общего матчевого таймера (15 минут), который замирает во время паузы."""
+    try:
+        battle = BattleState.get_or_none(BattleState.game_id == game_id)
+        if not battle:
+            return
+        battle_data = json.loads(battle.positions)
+        current = int(battle_data.get('accumulated_pause_time') or 0)
+        battle_data['accumulated_pause_time'] = current + int(seconds)
+        battle.positions = json.dumps(battle_data)
+        battle.save()
+    except Exception as e:
+        logger.warning(f'accumulate_pause_time error: {e}')
+
+
+def _compute_match_remaining(battle_data: Dict[str, Any], now: int) -> int:
+    """Считает оставшееся время общего матчевого таймера (900 сек = 15:00).
+    Источник истины на сервере. Таймер замирает во время паузы
+    (время пауз накапливается в accumulated_pause_time)."""
+    match_started = int(battle_data.get('match_started_at') or now)
+    accumulated_pause = int(battle_data.get('accumulated_pause_time') or 0)
+    remaining = 900 - (now - match_started - accumulated_pause)
+    return max(0, remaining)
+
 
 def check_game_timers(game_id: int, user_id: int) -> Tuple[bool, Optional[Dict]]:
     """
@@ -956,13 +1736,34 @@ def check_game_timers(game_id: int, user_id: int) -> Tuple[bool, Optional[Dict]]
         init_game_timer(game_id, game.player1_id, game.player2_id)
         timer = GameTimer.get_or_none(GameTimer.game_id == game_id)
 
+    now = int(time.time())
+
+    # Автозавершение паузы, если её длительность (1/3 минуты) истекла.
+    # Выбранное значение паузы (short=60с, long=180с) реально применяется.
     active_pause = GamePause.select().where(
         (GamePause.game_id == game_id) & (GamePause.is_active == 1)
     ).first()
     if active_pause:
-        return True, None
+        elapsed = now - active_pause.pause_start_time
+        if elapsed >= active_pause.pause_duration:
+            logger.info(f'Пауза автоматически завершена (длительность {active_pause.pause_duration}с истекла) для игры {game_id}')
+            GamePause.update(is_active=0).where(GamePause.id == active_pause.id).execute()
+            _accumulate_pause_time(game_id, active_pause.pause_duration)
+            # После окончания паузы продолжаем обычную обработку таймеров
+        else:
+            return True, None
 
-    now = int(time.time())
+    # ЖЁСТКАЯ СИНХРОНИЗАЦИЯ ФАЗЫ:
+    # Если бой уже начат (BattleState существует), но таймер почему-то остался
+    # в фазе 'setup' (из-за гонки инициализации боя), принудительно переключаем
+    # на 'battle'. Иначе check_game_timers НЕ передаёт ход по таймауту 30с (фаза
+    # setup обрабатывает только setup-таймаут), и один игрок ходит бесконечно,
+    # а у второго ход так и не наступает.
+    battle_for_phase = BattleState.get_or_none(BattleState.game_id == game_id)
+    if timer.game_phase == 'setup' and battle_for_phase is not None:
+        logger.info(f'Фаза таймера игры {game_id} была \'setup\', но бой начался — переключаю на \'battle\'')
+        GameTimer.update(game_phase='battle').where(GameTimer.game_id == game_id).execute()
+        timer.game_phase = 'battle'
 
     # Фаза setup
     if timer.game_phase == 'setup':
@@ -997,6 +1798,44 @@ def check_game_timers(game_id: int, user_id: int) -> Tuple[bool, Optional[Dict]]
             return True, None
 
         turn_limit = timer.turn_time_limit
+
+        # ГРУППОВОЙ БОЙ (pending_combat): отдельный 30-секундный таймер.
+        # Если во время покер-боя истёк таймер хода, НЕ уничтожаем корабли
+        # и НЕ отменяем групповой бой. Вместо этого просто передаём ход
+        # групповой атаки противнику (следующему актору в pending_combat),
+        # чтобы групповая атака продолжилась с другой стороны.
+        battle_data = json.loads(battle.positions)
+        pending_combat = battle_data.get('pending_combat')
+        if pending_combat:
+            turn_elapsed = now - battle.move_start_time
+            if turn_elapsed >= turn_limit:
+                logger.info(f'Групповой бой {game_id}: таймер хода истёк, передаю ход групповой атаки противнику без уничтожения кораблей')
+                # НЕ вызываем _resolve_pending_combat (он уничтожает корабли).
+                # Корабли остаются целыми, групповая атака НЕ отменяется.
+                # Просто переключаем next_actor на противоположную сторону.
+                _advance_poker_turn(pending_combat, battle_data)
+
+                next_actor = pending_combat.get('next_actor')
+                if next_actor == 'attacker':
+                    next_actor_id = pending_combat.get('attacker_player_id')
+                else:
+                    next_actor_id = pending_combat.get('defender_player_id')
+
+                if next_actor_id and battle.status != 'finished' and game.status != 'finished':
+                    battle.current_turn_player_id = next_actor_id
+                    battle.status = 'TURN_P2' if next_actor_id == game.player2_id else 'TURN_P1'
+                    battle_data['current_turn'] = next_actor_id
+                    battle_data['status'] = battle.status
+
+                battle.move_start_time = now
+                battle_data['move_timer'] = 30
+                battle_data['pending_combat'] = pending_combat
+                battle.positions = json.dumps(battle_data)
+                battle.save()
+                timer.current_turn_player_id = battle.current_turn_player_id
+                timer.current_turn_start_time = battle.move_start_time
+                timer.save()
+                return True, None
 
         # Обрабатываем все просроченные интервалы подряд
         while True:
@@ -1066,33 +1905,63 @@ def is_game_paused(game_id: int) -> bool:
 # =============================================================================
 
 app = Flask(__name__)
-app.secret_key = os.environ.get('SECRET_KEY') or os.urandom(24).hex()
+
+# Фиксированный fallback-ключ, чтобы сессии переживали перезагрузку сервера.
+# Приоритет: переменная окружения SECRET_KEY, затем ключ из файла .secret_key,
+# затем фиксированный ключ (вместо os.urandom который всё ломает при рестарте).
+_secret_from_env = os.environ.get('SECRET_KEY')
+if _secret_from_env:
+    app.secret_key = _secret_from_env
+else:
+    _secret_file = '.secret_key'
+    try:
+        if os.path.exists(_secret_file):
+            with open(_secret_file, 'r', encoding='ascii') as f:
+                app.secret_key = f.read().strip()
+        else:
+            import secrets as _secrets
+            _generated = _secrets.token_hex(32)
+            with open(_secret_file, 'w', encoding='ascii') as f:
+                f.write(_generated)
+            app.secret_key = _generated
+    except Exception:
+        # Крайний fallback — фиксированный ключ (не os.urandom!)
+        app.secret_key = 'fixed-secret-key-2025-navy-battle-game-do-not-leak'
 
 cookie_secure_env = os.environ.get('SESSION_COOKIE_SECURE', '').strip().lower()
 cookie_secure = cookie_secure_env in ('1', 'true', 'yes', 'on')
 cookie_samesite = os.environ.get('SESSION_COOKIE_SAMESITE')
 if cookie_samesite is None:
+    # Для cross-origin запросов с credentials SameSite=None обязателен
+    # Если фронт на другом домене — используем None
     cookie_samesite = 'None' if cookie_secure else 'Lax'
 
 app.config['SESSION_COOKIE_SAMESITE'] = cookie_samesite
 app.config['SESSION_COOKIE_SECURE'] = cookie_secure
-app.config['SESSION_COOKIE_HTTPONLY'] = False
+app.config['SESSION_COOKIE_HTTPONLY'] = False  # Позволяет JS читать куку для проверки авторизации
 app.config['SESSION_COOKIE_DOMAIN'] = None
 app.config['SESSION_COOKIE_PATH'] = '/'
 
-allowed_origins = [
-    'https://gamekw.com', 'https://www.gamekw.com'
-] if os.environ.get('FLASK_ENV') == 'production' else [
-    'http://localhost:3000', 'http://127.0.0.1:3000',
-    'http://localhost:5173', 'http://127.0.0.1:5173',
-    'http://localhost:5174', 'http://127.0.0.1:5174',
-    'http://localhost:8080', 'http://127.0.0.1:8080',
-    'http://10.2.0.2:5174', 'http://192.168.3.16:5174'
-]
+# Список разрешённых origin'ов (CORS) — production и dev
+_allowed_origins_from_env = os.environ.get('CORS_ORIGINS', '')
+if _allowed_origins_from_env:
+    allowed_origins = [o.strip() for o in _allowed_origins_from_env.split(',') if o.strip()]
+elif os.environ.get('FLASK_ENV') == 'production':
+    allowed_origins = [
+        'https://admiral-igra.ru', 'https://www.admiral-igra.ru',  # боевой фронт
+    ]
+else:
+    allowed_origins = [
+        'http://localhost:3000', 'http://127.0.0.1:3000',
+        'http://localhost:5173', 'http://127.0.0.1:5173',
+        'http://localhost:5174', 'http://127.0.0.1:5174',
+        'http://localhost:8080', 'http://127.0.0.1:8080',
+        'http://10.2.0.2:5174', 'http://192.168.3.16:5174',
+    ]
 
 CORS(app, origins=allowed_origins, supports_credentials=True,
-     allow_headers=['Content-Type', 'Authorization'],
-     methods=['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'])
+     allow_headers=['Content-Type', 'Authorization', 'X-Requested-With'],
+     methods=['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'])
 
 
 # =============================================================================
@@ -1503,9 +2372,18 @@ def play_friend() -> Any:
         PlayerShips.create(game_id=game.id, user_id=user_id, ships=json.dumps([]))
         SetupStatus.create(game_id=game.id, user_id=user_id, done=0)
 
+    frontend_url = request.headers.get('Origin') or request.headers.get('Referer', '')
+    if not frontend_url or 'localhost' in frontend_url or '127.0.0.1' in frontend_url:
+        frontend_url = 'http://localhost:5173'
+    else:
+        # Extract scheme+host from Origin header
+        import re
+        match = re.match(r'(https?://[^/]+)', frontend_url)
+        frontend_url = match.group(1) if match else frontend_url.rstrip('/')
+
     return jsonify({
         'ok': True, 'game_id': game.id, 'invite_code': invite_code,
-        'invite_link': f'http://localhost:3366/game/{invite_code}'
+        'invite_link': f'{frontend_url}/game/{invite_code}'
     })
 
 
@@ -1554,7 +2432,7 @@ def check_opponent(game_id: int) -> Any:
 
     ok, resp = check_game_timers(game_id, user_id)
     if not ok:
-        return jsonify({'ready': False})
+        return jsonify(resp)
 
     game = Game.get_or_none(Game.id == game_id)
     if not game:
@@ -1655,10 +2533,49 @@ def check_setup_done(game_id: int) -> Any:
     battle_exists = BattleState.get_or_none(game_id=game_id) is not None
 
     if p1_setup and p1_setup.done and p2_setup and p2_setup.done:
-        if not battle_exists:
-            init_battle_state(game_id, game.player1_id, game.player2_id)
+        # АТОМАРНО инициализируем бой (только один из игроков это сделает) и
+        # после инициализации ПРОВЕРЯЕМ, что BattleState действительно создан
+        # с позициями ОБОИХ игроков. Это исключает гонку, когда один игрок уже
+        # ушёл в бой, а второй застревает в бесконечной загрузке из-за
+        # неудачного / запоздалого init_battle_state.
+        try:
+            if not battle_exists:
+                with db.atomic():
+                    # Повторная проверка внутри транзакции — защита от гонки двух
+                    # одновременных опросов (один уже мог инициализировать).
+                    if BattleState.get_or_none(game_id=game_id) is None:
+                        init_battle_state(game_id, game.player1_id, game.player2_id)
+                        battle_exists = True
+        except Exception as e:
+            logger.error(f'check_setup_done: не удалось инициализировать бой {game_id}: {e}')
+            return jsonify({'ok': False, 'error': 'Не удалось начать бой'}), 500
+
+        # Проверяем, что бой действительно готов: есть BattleState и позиции обоих игроков.
+        ready_for_battle = False
+        bs = BattleState.get_or_none(game_id=game_id)
+        if bs:
+            try:
+                bdata = json.loads(bs.positions)
+                pos = bdata.get('positions', {})
+                ready_for_battle = (
+                    str(game.player1_id) in pos
+                    and str(game.player2_id) in pos
+                    and len(pos.get(str(game.player1_id), [])) > 0
+                    and len(pos.get(str(game.player2_id), [])) > 0
+                )
+            except Exception:
+                ready_for_battle = False
+
+        if ready_for_battle:
+            return jsonify({
+                'ready': True, 'opponent_progress': opponent_progress, 'battle_initialized': True,
+                'player1_id': game.player1_id, 'player2_id': game.player2_id
+            })
+        # Бой ещё не готов полностью — не сигнализируем готовность, чтобы
+        # клиент не уходил в "Загрузка битвы..." раньше времени.
         return jsonify({
-            'ready': True, 'opponent_progress': opponent_progress, 'battle_initialized': True,
+            'ready': False, 'opponent_progress': opponent_progress,
+            'battle_initialized': battle_exists,
             'player1_id': game.player1_id, 'player2_id': game.player2_id
         })
 
@@ -1706,15 +2623,16 @@ def lobby() -> Any:
     if 'user_id' not in session:
         return jsonify({'ok': False, 'error': 'Не авторизован'})
 
+    # Периодическая очистка мусора и брошенных игр (каждый 5-й запрос к лобби)
+    _cleanup_counter = getattr(lobby, '_cleanup_counter', 0) + 1
+    lobby._cleanup_counter = _cleanup_counter  # type: ignore[attr-defined]
+    if _cleanup_counter % 5 == 0:
+        cleanup_stale_games()
+        cleanup_offline_users()
+
     empty_games = Game.select().where(Game.player1_id.is_null() & Game.player2_id.is_null())
     for game in empty_games:
-        GameTimer.delete().where(GameTimer.game_id == game.id).execute()
-        GamePause.delete().where(GamePause.game_id == game.id).execute()
-        SetupStatus.delete().where(SetupStatus.game_id == game.id).execute()
-        PlayerShips.delete().where(PlayerShips.game_id == game.id).execute()
-        BattleState.delete().where(BattleState.game_id == game.id).execute()
-        ChatMessage.delete().where(ChatMessage.game_id == game.id).execute()
-        game.delete_instance()
+        _delete_game_cascade(game.id)
 
     queue_players = (Queue
                      .select(Queue, User)
@@ -1742,7 +2660,7 @@ def lobby() -> Any:
             'creator_id': g.player1.id,
             'creator_nickname': g.player1.nickname,
             'created_at': g.created_at,
-            'invite_link': f'http://127.0.0.1:4466/game/{g.invite_code}'
+        'invite_link': None  # Will be constructed on frontend
         })
 
     return jsonify({
@@ -1760,13 +2678,7 @@ def create_private_room() -> Any:
 
     old_games = Game.select().where(Game.player1_id == user_id, Game.player2_id.is_null())
     for g in old_games:
-        GameTimer.delete().where(GameTimer.game_id == g.id).execute()
-        GamePause.delete().where(GamePause.game_id == g.id).execute()
-        SetupStatus.delete().where(SetupStatus.game_id == g.id).execute()
-        PlayerShips.delete().where(PlayerShips.game_id == g.id).execute()
-        BattleState.delete().where(BattleState.game_id == g.id).execute()
-        ChatMessage.delete().where(ChatMessage.game_id == g.id).execute()
-        g.delete_instance()
+        _delete_game_cascade(g.id)
 
     invite_code = str(random.randint(10000, 99999))
     while Game.select().where(Game.invite_code == invite_code).exists():
@@ -1778,9 +2690,17 @@ def create_private_room() -> Any:
         SetupStatus.create(game_id=game.id, user_id=user_id, done=0)
         init_game_timer(game.id, user_id, None)
 
+    frontend_url = request.headers.get('Origin') or request.headers.get('Referer', '')
+    if not frontend_url or 'localhost' in frontend_url or '127.0.0.1' in frontend_url:
+        frontend_url = 'http://localhost:5173'
+    else:
+        import re
+        match = re.match(r'(https?://[^/]+)', frontend_url)
+        frontend_url = match.group(1) if match else frontend_url.rstrip('/')
+
     return jsonify({
         'ok': True, 'game_id': game.id, 'invite_code': invite_code,
-        'invite_link': f'http://127.0.0.1:4466/game/{invite_code}'
+        'invite_link': f'{frontend_url}/game/{invite_code}'
     })
 
 
@@ -2035,18 +2955,27 @@ def get_timer_status(game_id: int) -> Any:
         if not battle:
             return jsonify({'ok': False, 'error': 'Состояние боя не найдено'})
 
+        battle_data = json.loads(battle.positions)
         turn_elapsed = now - battle.move_start_time
         turn_remaining = max(0, timer.turn_time_limit - turn_elapsed)
 
+        # ОБЩИЙ ТАЙМЕР МАТЧА (15 минут): вычисляем реальное оставшееся время
+        # с учётом elapsed времени с начала хода. Источник времени — сервер.
         if battle.current_turn_player_id == user_id:
-            total_remaining = timer.total_time_p1 if user_id == game.player1_id else timer.total_time_p2
+            total_base = timer.total_time_p1 if user_id == game.player1_id else timer.total_time_p2
         else:
-            total_remaining = timer.total_time_p2 if user_id == game.player1_id else timer.total_time_p1
+            total_base = timer.total_time_p2 if user_id == game.player1_id else timer.total_time_p1
+
+        # Вычитаем время текущего хода из общего таймера (если ход ещё не истёк)
+        total_remaining = max(0, total_base - turn_elapsed)
+
+        # ОБЩИЙ ТАЙМЕР МАТЧА (15:00) — общее время игры, источник истины на сервере.
+        match_remaining = _compute_match_remaining(battle_data, now)
 
         return jsonify({
             'ok': True, 'phase': 'battle', 'turn_remaining': turn_remaining,
             'total_remaining': total_remaining, 'current_turn_player_id': battle.current_turn_player_id,
-            'is_paused': is_paused
+            'is_paused': is_paused, 'match_remaining': match_remaining
         })
 
 
@@ -2101,6 +3030,13 @@ def end_pause(game_id: int) -> Any:
     if not game or user_id not in (game.player1_id, game.player2_id):
         return jsonify({'ok': False, 'error': 'Доступ запрещен'})
 
+    active = GamePause.select().where(
+        GamePause.game_id == game_id, GamePause.is_active == 1
+    ).first()
+    if active:
+        actual = int(time.time()) - active.pause_start_time
+        actual = max(0, min(actual, active.pause_duration))
+        _accumulate_pause_time(game_id, actual)
     GamePause.update(is_active=0).where(
         GamePause.game_id == game_id, GamePause.is_active == 1
     ).execute()
@@ -2163,6 +3099,8 @@ def battle_state(game_id: int) -> Any:
         if changed:
             battle.positions = json.dumps(battle_data)
             battle.save()
+
+        _resolve_delayed_finish_if_ready(battle_data, game, battle)
     except Exception as e:
         logger.error(f'Ошибка парсинга JSON для игры {game_id}: {e}')
 
@@ -2182,9 +3120,13 @@ def battle_state(game_id: int) -> Any:
         user_total_time = battle.total_time_p2
         opponent_total_time = battle.total_time_p1
 
+    # ОБЩИЙ ТАЙМЕР МАТЧА (15:00) — общее время игры, источник истины на сервере.
+    match_remaining = _compute_match_remaining(battle_data, now)
+
     return jsonify({
         'ok': True,
         'positions': battle_data['positions'],
+        'groups': battle_data.get('groups', {}),
         'pending_combat': battle_data.get('pending_combat'),
         'current_turn': battle.current_turn_player_id,
         'status': battle.status,
@@ -2198,7 +3140,9 @@ def battle_state(game_id: int) -> Any:
         'user_total_time': user_total_time,
         'opponent_total_time': opponent_total_time,
         'player1_id': game.player1_id,
-        'player2_id': game.player2_id
+        'player2_id': game.player2_id,
+        'match_remaining': match_remaining,
+        'server_time': now
     })
 
 
@@ -2234,7 +3178,8 @@ def battle_combat_action(game_id: int) -> Any:
 
     data = request.get_json() or {}
     action = data.get('action')
-    if action not in ('reveal', 'stop'):
+    # Поддерживаем дополнительные действия из фронтенда: select_piece, finish, retreat
+    if action not in ('reveal', 'stop', 'select_piece', 'finish', 'retreat'):
         return jsonify({'ok': False, 'error': 'Некорректное действие'})
 
     role = 'attacker' if user_id == pending.get('attacker_player_id') else 'defender'
@@ -2248,49 +3193,71 @@ def battle_combat_action(game_id: int) -> Any:
     d_revealed_n = int(pending.get('defender_revealed_n') or 0)
 
     if action == 'reveal':
-        # Auto-reveal mechanic: defender reveals enough ships to exceed attacker strength
-        attacker_revealed = int(pending.get('attacker_revealed_n') or 0)
-        defender_revealed = int(pending.get('defender_revealed_n') or 0)
+        # Reveal mechanic: игрок выбирает какой фишку показать. В групповых боях
+        # раскрытие происходит по порядку pending_ship_ids, чтобы ближайшие к цели
+        # показывались первыми вне зависимости от клика игрока.
+        selected_ship_ids = data.get('ship_ids') or []
         
-        if role == 'attacker':
-            if attacker_revealed >= len(attacker_ship_ids):
-                return jsonify({'ok': False, 'error': 'Больше нечего раскрывать'})
-            # Attacker reveals ONE ship at a time
-            pending['attacker_revealed_n'] = attacker_revealed + 1
+        logger.info(f'Reveal action: role={role}, selected_ship_ids={selected_ship_ids}')
+
+        if not _validate_pending_combat_reveal_selection(pending, battle_data, role, selected_ship_ids):
+            return jsonify({'ok': False, 'error': 'Неверный выбор фишек для показа'})
+
+        if selected_ship_ids:
+            if role == 'attacker':
+                already_revealed = set(pending.get('attacker_revealed_ids') or [])
+                valid_selected_count = sum(1 for sid in selected_ship_ids if sid not in already_revealed and sid in attacker_ship_ids)
+            else:
+                already_revealed = set(pending.get('defender_revealed_ids') or [])
+                valid_selected_count = sum(1 for sid in selected_ship_ids if sid not in already_revealed and sid in defender_ship_ids)
+            reveal_count = max(1, valid_selected_count)
         else:
-            if defender_revealed >= len(defender_ship_ids):
-                return jsonify({'ok': False, 'error': 'Больше нечего раскрывать'})
-            # Defender reveals ONE ship at a time (poker rule: incremental reveal)
-            # Calculate attacker's current revealed strength
-            a_ships_for_strength = battle_data.get('positions', {}).get(str(pending.get('attacker_player_id')), []) or []
-            d_ships_for_strength = battle_data.get('positions', {}).get(str(pending.get('defender_player_id')), []) or []
-            a_by_id_for_strength = {s.get('id'): s for s in a_ships_for_strength}
-            d_by_id_for_strength = {s.get('id'): s for s in d_ships_for_strength}
-            a_ordered_for_str = [a_by_id_for_strength.get(i) for i in attacker_ship_ids if i in a_by_id_for_strength]
-            d_ordered_for_str = [d_by_id_for_strength.get(i) for i in defender_ship_ids if i in d_by_id_for_strength]
-            a_ordered_for_str = [s for s in a_ordered_for_str if s]
-            d_ordered_for_str = [s for s in d_ordered_for_str if s]
+            reveal_count = 1
 
-            a_strength_now = _poker_strength(a_ordered_for_str, attacker_revealed)
-            d_strength_now = _poker_strength(d_ordered_for_str, defender_revealed)
-
-            # Poker rule: defender reveals ONE ship at a time
-            # If defender's current strength is still less than attacker's, reveal one more
-            pending['defender_revealed_n'] = defender_revealed + 1
-
-        # Mark revealed ships in positions
-        a_ships = battle_data.get('positions', {}).get(str(pending.get('attacker_player_id')), []) or []
-        d_ships = battle_data.get('positions', {}).get(str(pending.get('defender_player_id')), []) or []
-        a_by_id = {s.get('id'): s for s in a_ships}
-        d_by_id = {s.get('id'): s for s in d_ships}
-        _ensure_pending_reveals_marked([a_by_id.get(i) for i in attacker_ship_ids if i in a_by_id], int(pending.get('attacker_revealed_n') or 0))
-        _ensure_pending_reveals_marked([d_by_id.get(i) for i in defender_ship_ids if i in d_by_id], int(pending.get('defender_revealed_n') or 0))
+        # If specific ship IDs were selected by the player, use selected_ids mode
+        # to reveal exactly those ships (not just first N in order)
+        if selected_ship_ids:
+            try:
+                selected_ship_ids = [int(sid) for sid in selected_ship_ids]
+            except Exception:
+                pass
+            new_ids = _reveal_pending_combat_ships_in_order(pending, battle_data, role, reveal_count, selected_ids=selected_ship_ids)
+        else:
+            new_ids = _reveal_pending_combat_ships_in_order(pending, battle_data, role, reveal_count)
+        if not new_ids:
+            return jsonify({'ok': False, 'error': 'Все выбранные фишки уже раскрыты'})
+        logger.info(f'{role.capitalize()} revealed ordered ships: {new_ids}')
 
         # Сбрасываем таймер хода после каждого reveal в групповом бою
         battle_data['move_timer'] = 30
         battle.move_start_time = int(time.time())
 
         _advance_poker_turn(pending, battle_data)
+
+        # Автоматически завершаем бой если ВСЕ фишки с обеих сторон раскрыты
+        a_all_revealed = int(pending.get('attacker_revealed_n') or 0) >= len(attacker_ship_ids)
+        d_all_revealed = int(pending.get('defender_revealed_n') or 0) >= len(defender_ship_ids)
+        if a_all_revealed and d_all_revealed:
+            logger.info(f'Auto-finishing combat: all ships revealed (a={pending.get("attacker_revealed_n")}/{len(attacker_ship_ids)}, d={pending.get("defender_revealed_n")}/{len(defender_ship_ids)})')
+            battle_info = _resolve_pending_combat(battle_data, game, battle)
+            if battle.status != 'finished' and game.status != 'finished':
+                opponent_id = get_opponent_id(game, user_id)
+                if opponent_id:
+                    battle.current_turn_player_id = opponent_id
+                    battle.move_start_time = int(time.time())
+                    battle.status = 'TURN_P2' if battle.current_turn_player_id == game.player2_id else 'TURN_P1'
+                    battle_data['move_timer'] = 30
+                    timer = GameTimer.get_or_none(GameTimer.game_id == game_id)
+                    if timer:
+                        timer.current_turn_player_id = battle.current_turn_player_id
+                        timer.current_turn_start_time = battle.move_start_time
+                        timer.save()
+            battle.positions = json.dumps(battle_data)
+            battle.save()
+            return jsonify({'ok': True, 'battle': battle_data, 'battle_info': battle_info})
+
+        # Обновляем pending_combat в battle_data с новым next_actor
+        battle_data['pending_combat'] = pending
 
         # Обновляем текущий ход в бою согласно следующему актору
         next_actor = pending.get('next_actor')
@@ -2304,6 +3271,29 @@ def battle_combat_action(game_id: int) -> Any:
             battle_data['current_turn'] = next_actor_id
             battle_data['status'] = battle.status
 
+    if action == 'select_piece':
+        # Выбираем фишку для раскрытия/дальнейшего действия
+        ship_id = data.get('ship_id')
+        try:
+            ship_id = int(ship_id)
+        except Exception:
+            return jsonify({'ok': False, 'error': 'Некорректный ID фишки'})
+
+        # Убедимся, что фишка принадлежит игроку и жива
+        my_ships = battle_data.get('positions', {}).get(str(user_id), []) or []
+        ship = next((s for s in my_ships if s.get('id') == ship_id and s.get('alive', True)), None)
+        if not ship:
+            return jsonify({'ok': False, 'error': 'Фишка не найдена или уничтожена'})
+
+        pending['selected_ship_id'] = ship_id
+        # Небольшое уведомление для клиента
+        pending['notification'] = f"Фишка {ship_id} выбрана"
+
+        battle_data['pending_combat'] = pending
+        battle.positions = json.dumps(battle_data)
+        battle.save()
+        return jsonify({'ok': True, 'battle': battle_data, 'pending_combat': pending})
+
     if action == 'stop':
         # Stop immediately resolves with currently revealed strengths
         battle_info = _resolve_pending_combat(battle_data, game, battle)
@@ -2316,6 +3306,169 @@ def battle_combat_action(game_id: int) -> Any:
                 battle.move_start_time = int(time.time())
                 battle.status = 'TURN_P2' if battle.current_turn_player_id == game.player2_id else 'TURN_P1'
                 battle_data['move_timer'] = 30  # Сбрасываем таймер хода
+
+                timer = GameTimer.get_or_none(GameTimer.game_id == game_id)
+                if timer:
+                    timer.current_turn_player_id = battle.current_turn_player_id
+                    timer.current_turn_start_time = battle.move_start_time
+                    timer.save()
+
+        battle.positions = json.dumps(battle_data)
+        battle.save()
+        return jsonify({'ok': True, 'battle': battle_data, 'battle_info': battle_info})
+
+    if action == 'finish':
+        # Explicit finish (frontend 'finish') — resolve current pending combat.
+        # Если была выбрана фишка для показа, то сначала автоматически раскрываем её
+        # в порядке группы и даём второй стороне короткое время увидеть её.
+        selected_ship_ids = data.get('ship_ids') or []
+        finish_requested_at = pending.get('finish_requested_at')
+        if selected_ship_ids:
+            try:
+                selected_ship_ids = [int(sid) for sid in selected_ship_ids]
+            except Exception:
+                selected_ship_ids = [sid for sid in selected_ship_ids if isinstance(sid, int)]
+
+            if role == 'attacker':
+                already_revealed = set(pending.get('attacker_revealed_ids') or [])
+                valid_selected_count = sum(1 for sid in selected_ship_ids if sid not in already_revealed and sid in attacker_ship_ids)
+            else:
+                already_revealed = set(pending.get('defender_revealed_ids') or [])
+                valid_selected_count = sum(1 for sid in selected_ship_ids if sid not in already_revealed and sid in defender_ship_ids)
+
+            if valid_selected_count and not finish_requested_at:
+                _reveal_pending_combat_ships_in_order(pending, battle_data, role, valid_selected_count)
+                pending['finish_requested_at'] = int(time.time())
+                pending['finish_delay_seconds'] = 2
+                pending['finish_initiator_id'] = user_id
+                battle_data['pending_combat'] = pending
+                battle.positions = json.dumps(battle_data)
+                battle.save()
+                return jsonify({'ok': True, 'battle': battle_data, 'pending_combat': pending})
+
+        selected_ship_id = pending.get('selected_ship_id')
+        if not selected_ship_ids and selected_ship_id is not None:
+            if role == 'attacker':
+                already_revealed = set(pending.get('attacker_revealed_ids') or [])
+                should_reveal = selected_ship_id in attacker_ship_ids and selected_ship_id not in already_revealed
+            else:
+                already_revealed = set(pending.get('defender_revealed_ids') or [])
+                should_reveal = selected_ship_id in defender_ship_ids and selected_ship_id not in already_revealed
+
+            if should_reveal and not finish_requested_at:
+                _reveal_pending_combat_ships_in_order(pending, battle_data, role, 1)
+                pending['finish_requested_at'] = int(time.time())
+                pending['finish_delay_seconds'] = 2
+                pending['finish_initiator_id'] = user_id
+                battle_data['pending_combat'] = pending
+                battle.positions = json.dumps(battle_data)
+                battle.save()
+                return jsonify({'ok': True, 'battle': battle_data, 'pending_combat': pending})
+
+        if finish_requested_at:
+            finish_delay = int(pending.get('finish_delay_seconds') or 2)
+            if int(time.time()) < int(finish_requested_at) + finish_delay:
+                battle.positions = json.dumps(battle_data)
+                battle.save()
+                return jsonify({'ok': True, 'battle': battle_data, 'pending_combat': pending})
+
+        battle_info = _resolve_pending_combat(battle_data, game, battle)
+
+        # Передача хода оппоненту, если бой не завершён
+        if battle.status != 'finished' and game.status != 'finished':
+            opponent_id = get_opponent_id(game, user_id)
+            if opponent_id:
+                battle.current_turn_player_id = opponent_id
+                battle.move_start_time = int(time.time())
+                battle.status = 'TURN_P2' if battle.current_turn_player_id == game.player2_id else 'TURN_P1'
+                battle_data['move_timer'] = 30
+
+                timer = GameTimer.get_or_none(GameTimer.game_id == game_id)
+                if timer:
+                    timer.current_turn_player_id = battle.current_turn_player_id
+                    timer.current_turn_start_time = battle.move_start_time
+                    timer.save()
+
+        battle.positions = json.dumps(battle_data)
+        battle.save()
+        return jsonify({'ok': True, 'battle': battle_data, 'battle_info': battle_info})
+
+    if action == 'retreat':
+        # Retreat: destroy only REVEALED ships of the losing side, unrevealed ships remain alive
+        pending = battle_data.get('pending_combat') or {}
+        attacker_player_id = pending.get('attacker_player_id')
+        defender_player_id = pending.get('defender_player_id')
+        attacker_ship_ids = pending.get('attacker_ship_ids') or []
+        defender_ship_ids = pending.get('defender_ship_ids') or []
+        a_revealed_n = int(pending.get('attacker_revealed_n') or 0)
+        d_revealed_n = int(pending.get('defender_revealed_n') or 0)
+
+        a_ships_all = battle_data.get('positions', {}).get(str(attacker_player_id), []) or []
+        d_ships_all = battle_data.get('positions', {}).get(str(defender_player_id), []) or []
+
+        a_by_id = {s.get('id'): s for s in a_ships_all if s.get('alive', True)}
+        d_by_id = {s.get('id'): s for s in d_ships_all if s.get('alive', True)}
+
+        a_ordered = [a_by_id.get(i) for i in attacker_ship_ids if i in a_by_id]
+        d_ordered = [d_by_id.get(i) for i in defender_ship_ids if i in d_by_id]
+        a_ordered = [s for s in a_ordered if s]
+        d_ordered = [s for s in d_ordered if s]
+
+        a_strength = _poker_strength(a_ordered, a_revealed_n)
+        d_strength = _poker_strength(d_ordered, d_revealed_n)
+
+        attacker_destroyed = False
+        defender_destroyed = False
+        if a_strength > d_strength:
+            defender_destroyed = True
+        elif d_strength > a_strength:
+            attacker_destroyed = True
+        else:
+            attacker_destroyed = True
+            defender_destroyed = True
+
+        # При retreat уничтожаем только РАСКРЫТЫЕ корабли проигравшей стороны
+        if attacker_destroyed:
+            for s in a_ordered[:a_revealed_n]:
+                s['alive'] = False
+                s['revealed'] = True
+        if defender_destroyed:
+            for s in d_ordered[:d_revealed_n]:
+                s['alive'] = False
+                s['revealed'] = True
+
+        # Clear pending combat
+        battle_data.pop('pending_combat', None)
+
+        winner_id = check_victory(battle_data, game)
+        if winner_id is not None:
+            battle.status = 'finished'
+            game.status = 'finished'
+            game.save()
+            battle_data['status'] = 'finished'
+            battle_data['winner_id'] = winner_id
+            battle.positions = json.dumps(battle_data)
+            battle.save()
+
+        battle_info = {
+            'attacker_destroyed': attacker_destroyed,
+            'defender_destroyed': defender_destroyed,
+            'attacker_strength': a_strength,
+            'defender_strength': d_strength,
+            'attacker_ship_ids': attacker_ship_ids,
+            'defender_ship_ids': defender_ship_ids,
+            'attacker_revealed_n': a_revealed_n,
+            'defender_revealed_n': d_revealed_n,
+            'retreated_ships': [],
+        }
+
+        if battle.status != 'finished' and game.status != 'finished':
+            opponent_id = get_opponent_id(game, user_id)
+            if opponent_id:
+                battle.current_turn_player_id = opponent_id
+                battle.move_start_time = int(time.time())
+                battle.status = 'TURN_P2' if battle.current_turn_player_id == game.player2_id else 'TURN_P1'
+                battle_data['move_timer'] = 30
 
                 timer = GameTimer.get_or_none(GameTimer.game_id == game_id)
                 if timer:
@@ -2611,9 +3764,10 @@ def create_group(game_id: int) -> Any:
     if battle_data.get('pending_combat'):
         return jsonify({'ok': False, 'error': 'Идёт бой (Покер). Сначала завершите бой.'})
 
-    data = request.get_json()
+    data = request.get_json() or {}
     ship_ids = data.get('ship_ids', [])
     ship_ids = list(ship_ids or [])
+    is_auto = bool(data.get('is_auto', False))
     # Убираем дубликаты, сохраняя порядок
     seen = set()
     ship_ids = [sid for sid in ship_ids if not (sid in seen or seen.add(sid))]
@@ -2647,7 +3801,8 @@ def create_group(game_id: int) -> Any:
 
     battle_data['groups'][group_id] = {
         'id': group_id, 'ships': ship_ids, 'total_strength': total_strength,
-        'leader_id': ship_ids[0], 'created_by': user_id, 'ship_type': ship_types[0], 'ship_count': len(group_ships)
+        'leader_id': ship_ids[0], 'created_by': user_id, 'ship_type': ship_types[0], 'ship_count': len(group_ships),
+        'is_auto': is_auto,
     }
 
     battle.positions = json.dumps(battle_data)
@@ -2983,7 +4138,7 @@ def battle_move(game_id: int) -> Any:
             if not (aircraft['x'] == aircraft_carrier['x'] and aircraft['y'] > aircraft_carrier['y']):
                 return jsonify({'ok': False, 'error': 'Самолет должен стоять впереди авианосца'})
         else:
-            # Player 2: вперед вверх
+            # Player 2: вперед вверх  
             if direction != 'N':
                 return jsonify({'ok': False, 'error': 'Самолет атакует только вперед'})
             fdx, fdy = 0, -1
@@ -3119,7 +4274,7 @@ def battle_move(game_id: int) -> Any:
         old_x, old_y = ship['x'], ship['y']
         dx_step = abs(new_x - old_x)
         dy_step = abs(new_y - old_y)
-        is_special_orbit_unit = ship.get('type') in ('Т', 'С')
+        is_special_orbit_unit = ship.get('type') in ('Т', 'С', 'М')
         distance = abs(new_x - old_x) + abs(new_y - old_y)
 
         if ship['type'] == 'ТК':
@@ -3244,6 +4399,14 @@ def battle_move(game_id: int) -> Any:
         battle_data['status'] = next_status
         battle_data['move_start_time'] = next_move_start_time
 
+        # Reform groups after move based on new positions
+        try:
+            groups_changed = recompute_auto_groups_for_user(battle_data, user_id)
+            if opponent_id is not None:
+                groups_changed = recompute_auto_groups_for_user(battle_data, opponent_id) or groups_changed
+        except Exception:
+            logger.exception('Auto group recompute failed after move')
+
         battle.positions = json.dumps(battle_data)
         battle.save()
 
@@ -3261,6 +4424,12 @@ def battle_move(game_id: int) -> Any:
         })
 
     if 'attack' in data:
+        # Перед атакой очищаем мёртвых кораблей из групп
+        try:
+            cleanup_dead_ships_from_groups(battle_data, user_id)
+        except Exception:
+            logger.exception('Cleanup groups failed')
+
         attack_data = data['attack']
         attacker_ship_id = attack_data.get('attacker_ship_id')
         target_x, target_y = attack_data.get('x'), attack_data.get('y')
@@ -3346,6 +4515,11 @@ def battle_move(game_id: int) -> Any:
         attacker_type = attacker.get('type', 'unknown')
         defender_type = target_ship.get('type', 'unknown')
 
+        # ОЧИСТКА ГРУПП: только удаляем мёртвые корабли из групп, НЕ переформируем
+        # Группы остаются в том виде как их создал игрок
+        cleanup_dead_ships_from_groups(battle_data, user_id)
+        cleanup_dead_ships_from_groups(battle_data, opponent_id)
+
         # Если корабли объединены в группы — бой идёт силами групп (сумма сил)
         attacker_group_id = attacker.get('group_id')
         defender_group_id = target_ship.get('group_id')
@@ -3357,19 +4531,29 @@ def battle_move(game_id: int) -> Any:
 
         battle_result: Dict[str, Any] = {'defender_loses_turn': False}
 
+        # ВАЖНО: Получаем корабли групп, убедившись что из правильного игрока
         if attacker_group_id:
             attacker_entities = _get_group_ships(battle_data, user_id, attacker_group_id)
+            if not attacker_entities:
+                return jsonify({'ok': False, 'error': 'Группа атакующего не найдена или пуста'})
             attacker_strength = _compute_group_strength(attacker_entities)
 
         if defender_group_id:
             defender_entities = _get_group_ships(battle_data, opponent_id, defender_group_id)
+            if not defender_entities:
+                return jsonify({'ok': False, 'error': 'Группа защитника не найдена или пуста'})
             defender_strength = _compute_group_strength(defender_entities)
 
         # Группы не включают спец-типы, поэтому спец-правила применяем только когда обе стороны одиночные
         # (мины/торпеды/АБ/подлодки и т.п. не должны быть в группе).
         if len(attacker_entities) == 1 and len(defender_entities) == 1:
-            defender_entities[0]['revealed'] = True
+            # При одиночной атаке атакующий показывает свою фишку (по правилам игры).
+            # Целевая фишка защитника тоже раскрывается (защитник показал, что было атаковано),
+            # КРОМЕ БАЗ (ВМБ, АБ): сам факт атаки на базу НЕ раскрывает её модель/тип.
+            # Атака по объекту и раскрытие объекта — разные вещи.
             attacker_entities[0]['revealed'] = True
+            if defender_type not in ('ВМБ', 'АБ'):
+                defender_entities[0]['revealed'] = True
 
             if defender_type == 'М' or attacker_type == 'М':
                 # МИНА (М) — не атомная бомба.
@@ -3394,14 +4578,31 @@ def battle_move(game_id: int) -> Any:
                         'defender_loses_turn': False,
                     }
             else:
-                battle_result = resolve_battle(attacker_type, defender_type)
-                if battle_result.get('special_explosion'):
-                    apply_ab_explosion(battle_data, target_x, target_y)
+                defender_in_special_launch_position = False
+                if defender_type == 'Т':
+                    defender_in_special_launch_position = _is_special_unit_attack_position(
+                        target_ship, battle_data, opponent_id, 'ТК', game)
+                elif defender_type == 'С':
+                    defender_in_special_launch_position = _is_special_unit_attack_position(
+                        target_ship, battle_data, opponent_id, 'А', game)
+
+                if defender_in_special_launch_position:
+                    attacker_entities[0]['alive'] = False
+                    defender_entities[0]['alive'] = False
+                    battle_result = {
+                        'attacker_destroyed': True,
+                        'defender_destroyed': True,
+                        'attacker_loses_turn': False,
+                    }
                 else:
-                    if battle_result.get('attacker_destroyed'):
-                        attacker_entities[0]['alive'] = False
-                    if battle_result.get('defender_destroyed'):
-                        defender_entities[0]['alive'] = False
+                    battle_result = resolve_battle(attacker_type, defender_type)
+                    if battle_result.get('special_explosion'):
+                        apply_ab_explosion(battle_data, target_x, target_y)
+                    else:
+                        if battle_result.get('attacker_destroyed'):
+                            attacker_entities[0]['alive'] = False
+                        if battle_result.get('defender_destroyed'):
+                            defender_entities[0]['alive'] = False
         else:
             # Групповой бой по правилу "Покера" делаем пошаговым процессом (онлайн):
             # создаём pending_combat и дальше стороны раскрывают силу через /battle/combat_action.
@@ -3409,12 +4610,125 @@ def battle_move(game_id: int) -> Any:
             d_ordered = defender_entities
             if attacker_group_id:
                 a_ordered = _order_group_ships_for_poker(battle_data, attacker_group_id, attacker_entities)
+                # ГАРАНТИРУЕМ, что attacker первый в списке (для правильного раскрытия)
+                # Переставляем attacker на первое место если его там нет
+                attacker_id = attacker.get('id')
+                attacker_index = next((i for i, s in enumerate(a_ordered) if s.get('id') == attacker_id), None)
+                if attacker_index is not None and attacker_index != 0:
+                    a_ordered[0], a_ordered[attacker_index] = a_ordered[attacker_index], a_ordered[0]
+                if target_ship and len(a_ordered) > 1:
+                    a_ordered = [a_ordered[0]] + _sort_ships_by_distance_to_ship(a_ordered[1:], target_ship)
             else:
                 a_ordered = sorted(attacker_entities, key=lambda s: int(s.get('id', 0)))
             if defender_group_id:
                 d_ordered = _order_group_ships_for_poker(battle_data, defender_group_id, defender_entities)
             else:
                 d_ordered = sorted(defender_entities, key=lambda s: int(s.get('id', 0)))
+
+            # Определяем, на какой позиции в d_ordered находится target_ship
+            # Это нужно, чтобы правильно установить defender_revealed_n
+            target_ship_id = target_ship.get('id') if target_ship else None
+            target_index_in_defender = 0
+            for i, s in enumerate(d_ordered):
+                if s.get('id') == target_ship_id:
+                    target_index_in_defender = i
+                    break
+            
+            # Если target_ship не на первом месте и он в группе, переставляем его на первое место
+            # (чтобы он был первым раскрытым для защитника)
+            if target_index_in_defender != 0 and defender_group_id:
+                d_ordered[0], d_ordered[target_index_in_defender] = d_ordered[target_index_in_defender], d_ordered[0]
+                target_index_in_defender = 0
+            if defender_group_id and target_ship and len(d_ordered) > 1:
+                d_ordered = [d_ordered[0]] + _sort_ships_by_distance_to_ship(d_ordered[1:], attacker)
+
+            # Detect T-shape branching for defender: 
+            # Найти ВСЕ примыкающие фишки того же цвета (включая те, что не в группе)
+            # Это позволяет игроку выбирать любые 2 из 3+ соседних фишек для формирования группы
+            defender_hidden_ids = []
+            d_first = d_ordered[0] if d_ordered else None
+            if d_first:
+                # Находим ВСЕ живые фишки защитника того же цвета, 
+                # примыкающие к ЛЮБОЙ фишке в d_ordered (включая те, что уже в группе и те, что нет)
+                target_color = get_ship_color(d_first.get('type', ''))
+                all_defender_ships = battle_data.get('positions', {}).get(str(opponent_id), []) or []
+                
+                # Собираем позиции всех кораблей уже в d_ordered
+                d_ordered_positions = set((s.get('x'), s.get('y')) for s in d_ordered)
+                
+                extra_same_color_adjacent = []
+                for s in all_defender_ships:
+                    if not s.get('alive', True):
+                        continue
+                    if s.get('type') in INDIVIDUAL_TYPES:
+                        continue
+                    if get_ship_color(s.get('type')) != target_color:
+                        continue
+                    # Примыкает к ЛЮБОЙ фишке из d_ordered?
+                    for d_ship in d_ordered:
+                        if abs(s.get('x', -99) - d_ship.get('x', -99)) + abs(s.get('y', -99) - d_ship.get('y', -99)) == 1:
+                            extra_same_color_adjacent.append(s)
+                            break
+                
+                # Убираем дубликаты с уже имеющимися в d_ordered
+                existing_ids = set(s.get('id') for s in d_ordered)
+                extra_ids = []
+                for s in extra_same_color_adjacent:
+                    if s.get('id') not in existing_ids:
+                        extra_ids.append(s.get('id'))
+                        d_ordered.append(s)
+                        existing_ids.add(s.get('id'))
+                
+                if extra_ids:
+                    # ВСЕ скрытые фишки (после target_ship = d_ordered[0]) - это опции для ветвления
+                    d_hidden = d_ordered[1:] if len(d_ordered) > 1 else []
+                    if len(d_hidden) >= 3:
+                        defender_hidden_ids = [s.get('id') for s in d_hidden]
+                        logger.info(f"T-shape branching detected for defender: {defender_hidden_ids}")
+                    elif len(d_hidden) >= 2:
+                        # Если избыточных меньше 3, но всё равно есть выбор - тоже ветвление
+                        defender_hidden_ids = [s.get('id') for s in d_hidden]
+                        logger.info(f"Branching with {len(d_hidden)} hidden ships: {defender_hidden_ids}")
+
+            # Detect T-shape branching for attacker (same logic as defender)
+            # Найти ВСЕ примыкающие фишки того же цвета для атакующего
+            attacker_hidden_ids = []
+            a_first = a_ordered[0] if a_ordered else None
+            if a_first:
+                # Находим ВСЕ живые фишки атакующего того же цвета, 
+                # примыкающие к ЛЮБОЙ фишке в a_ordered
+                target_color = get_ship_color(a_first.get('type', ''))
+                all_attacker_ships = battle_data.get('positions', {}).get(str(user_id), []) or []
+                
+                extra_same_color_adjacent = []
+                for s in all_attacker_ships:
+                    if not s.get('alive', True):
+                        continue
+                    if s.get('type') in INDIVIDUAL_TYPES:
+                        continue
+                    if get_ship_color(s.get('type')) != target_color:
+                        continue
+                    # Примыкает к ЛЮБОЙ фишке из a_ordered?
+                    for a_ship in a_ordered:
+                        if abs(s.get('x', -99) - a_ship.get('x', -99)) + abs(s.get('y', -99) - a_ship.get('y', -99)) == 1:
+                            extra_same_color_adjacent.append(s)
+                            break
+                
+                # Убираем дубликаты с уже имеющимися в a_ordered
+                existing_ids = set(s.get('id') for s in a_ordered)
+                extra_ids = []
+                for s in extra_same_color_adjacent:
+                    if s.get('id') not in existing_ids:
+                        extra_ids.append(s.get('id'))
+                        a_ordered.append(s)
+                        existing_ids.add(s.get('id'))
+                
+                if extra_ids:
+                    # ВСЕ скрытые фишки (после первой раскрытой = a_ordered[0]) - это опции для ветвления
+                    a_hidden = a_ordered[1:] if len(a_ordered) > 1 else []
+                    if len(a_hidden) >= 2:
+                        attacker_hidden_ids = [s.get('id') for s in a_hidden]
+                        logger.info(f"Branching detected for attacker: {attacker_hidden_ids}")
 
             battle_data['pending_combat'] = {
                 'attacker_player_id': user_id,
@@ -3424,20 +4738,97 @@ def battle_move(game_id: int) -> Any:
                 'attacker_ship_ids': [s.get('id') for s in a_ordered if s.get('id') is not None],
                 'defender_ship_ids': [s.get('id') for s in d_ordered if s.get('id') is not None],
                 'attacker_revealed_n': 1,
-                'defender_revealed_n': 0,
-                'next_actor': 'defender',
+                # target_ship уже раскрыт (на первом месте), поэтому defender_revealed_n = 1
+                'defender_revealed_n': 1,
+                'attacker_revealed_ids': [a_ordered[0].get('id')] if a_ordered else [],
+                'defender_revealed_ids': [d_ordered[0].get('id')] if d_ordered else [],
                 'target': {'x': target_x, 'y': target_y},
                 'started_at': int(time.time()),
             }
 
-            # Первую фишку атакующего раскрываем сразу
-            if a_ordered:
-                a_ordered[0]['revealed'] = True
+            # Add branching options if T-shape detected (defender can pick 2 of 3+ hidden ships)
+            if defender_hidden_ids:
+                # The branching_options lists the hidden ships the defender can choose from
+                battle_data['pending_combat']['branching_options'] = defender_hidden_ids
+                # Mark which ones are already selected (initially none)
+                battle_data['pending_combat']['branching_selected_ids'] = []
+                logger.info(f"Branching options added for defender: {defender_hidden_ids}")
+            
+            # Add branching options for attacker if detected
+            if attacker_hidden_ids:
+                battle_data['pending_combat']['attacker_branching_options'] = attacker_hidden_ids
+                battle_data['pending_combat']['attacker_branching_selected_ids'] = []
+                logger.info(f"Branching options added for attacker: {attacker_hidden_ids}")
 
-            # Передаём текущий ход в битве защитнику
-            battle.current_turn_player_id = opponent_id
-            battle.status = 'TURN_P2' if opponent_id == game.player2_id else 'TURN_P1'
-            battle_data['current_turn'] = opponent_id
+            # Логируем для отладки
+            logger.info(f"Battle started: {len(a_ordered)} attackers vs {len(d_ordered)} defenders")
+            logger.info(f"Attacker IDs: {battle_data['pending_combat']['attacker_ship_ids']}")
+            logger.info(f"Defender IDs: {battle_data['pending_combat']['defender_ship_ids']}")
+            logger.info(f"Attacker ship ID: {attacker.get('id')}, Target ship ID: {target_ship_id}")
+            logger.info(f"My ships count: {len(my_ships)}, Opponent ships count: {len(opponent_ships)}")
+            logger.info(f"My ships IDs: {[s.get('id') for s in my_ships]}")
+            logger.info(f"Opponent ships IDs: {[s.get('id') for s in opponent_ships]}")
+
+            # Пометим ЦЕЛЕВУЮ фишку (для UI) — это корабль, на который атакуют
+            if target_ship_id:
+                battle_data['pending_combat']['selected_ship_id'] = target_ship_id
+            
+            # Пометим также атакующего для UI
+            if attacker.get('id'):
+                battle_data['pending_combat']['attacker_ship_id'] = attacker.get('id')
+
+            # Раскрываем первого атакующего (a_ordered[0]) и целевого защитника (d_ordered[0])
+            # из positions
+            if a_ordered:
+                attacker_first_id = a_ordered[0].get('id')
+                attacker_first = next((s for s in my_ships if s.get('id') == attacker_first_id), None)
+                if attacker_first:
+                    attacker_first['revealed'] = True
+                    logger.info(f"Revealed first attacker: {attacker_first_id}")
+                else:
+                    logger.warning(f"Attacker first ship not found in my_ships: {attacker_first_id}")
+            
+            if d_ordered:
+                defender_first_id = d_ordered[0].get('id')
+                defender_first = next((s for s in opponent_ships if s.get('id') == defender_first_id), None)
+                if defender_first:
+                    defender_first['revealed'] = True
+                    logger.info(f"Revealed first defender (target): {defender_first_id}")
+                else:
+                    logger.warning(f"Defender first ship not found in opponent_ships: {defender_first_id}")
+
+            # Определяем кто слабее по РАСКРЫТЫМ фишкам - тот и показывает следующую фишку
+            a_ships_for_strength = battle_data.get('positions', {}).get(str(user_id), []) or []
+            d_ships_for_strength = battle_data.get('positions', {}).get(str(opponent_id), []) or []
+            a_by_id_for_strength = {s.get('id'): s for s in a_ships_for_strength}
+            d_by_id_for_strength = {s.get('id'): s for s in d_ships_for_strength}
+            a_ordered_for_str = [a_by_id_for_strength.get(i) for i in [s.get('id') for s in a_ordered] if i in a_by_id_for_strength]
+            d_ordered_for_str = [d_by_id_for_strength.get(i) for i in [s.get('id') for s in d_ordered] if i in d_by_id_for_strength]
+            a_ordered_for_str = [s for s in a_ordered_for_str if s]
+            d_ordered_for_str = [s for s in d_ordered_for_str if s]
+
+            # Считаем силу по РАСКРЫТЫМ фишкам (после раскрытия первой фишки каждой стороны)
+            a_strength_revealed = _poker_strength(a_ordered_for_str, 1)
+            d_strength_revealed = _poker_strength(d_ordered_for_str, 1)
+
+            # Тот, кто слабее по раскрытым фишкам — показывает следующую.
+            # При равенстве сил первым ходит атакующий.
+            if a_strength_revealed <= d_strength_revealed:
+                next_actor = 'attacker'
+                next_actor_id = user_id
+                logger.info(f"Attacker shows next (a={a_strength_revealed} <= d={d_strength_revealed})")
+            else:
+                next_actor = 'defender'
+                next_actor_id = opponent_id
+                logger.info(f"Defender shows next (d={d_strength_revealed} < a={a_strength_revealed})")
+
+            # Обновляем next_actor в pending_combat
+            battle_data['pending_combat']['next_actor'] = next_actor
+
+            # Передаём текущий ход в битве тому, кто слабее
+            battle.current_turn_player_id = next_actor_id
+            battle.status = 'TURN_P2' if next_actor_id == game.player2_id else 'TURN_P1'
+            battle_data['current_turn'] = next_actor_id
             battle_data['status'] = battle.status
 
             # Сбрасываем таймер хода при начале группового боя
@@ -3633,6 +5024,59 @@ def serve_frontend(path):
 # =============================================================================
 # ЗАПУСК ПРИЛОЖЕНИЯ
 # =============================================================================
+
+socketio = SocketIO(app, cors_allowed_origins='*')
+
+
+@socketio.on('connect')
+def handle_connect():
+    user_id = session.get('user_id')
+    if user_id:
+        join_room(f'user_{user_id}')
+        logger.info(f'WebSocket connected: user {user_id}')
+
+
+@socketio.on('join_game')
+def handle_join_game(data):
+    game_id = data.get('game_id')
+    if game_id:
+        room = f'game_{game_id}'
+        join_room(room)
+        logger.info(f'User joined game room: {room}')
+
+
+@socketio.on('leave_game')
+def handle_leave_game(data):
+    game_id = data.get('game_id')
+    if game_id:
+        leave_room(f'game_{game_id}')
+
+
+def emit_game_state(game_id: int, battle_data: dict, user_id: Optional[int] = None) -> None:
+    """Вещает состояние битвы всем игрокам в комнате игры."""
+    try:
+        now = int(time.time())
+        # АКТУАЛЬНЫЕ ТАЙМЕРЫ, вычисленные на сервере (source of truth).
+        # Клиент использует их как таргет-таймстампы и сам пересчитывает
+        # отображение через визуальный тикер (target - Date.now()).
+        payload = dict(battle_data)
+        payload['match_remaining'] = _compute_match_remaining(battle_data, now)
+        move_start = int(battle_data.get('move_start_time') or now)
+        payload['move_time_left'] = max(0, int(battle_data.get('move_timer') or 30) - (now - move_start))
+        payload['server_time'] = now
+        payload['match_started_at'] = int(battle_data.get('match_started_at') or now)
+        payload['accumulated_pause_time'] = int(battle_data.get('accumulated_pause_time') or 0)
+        if user_id is not None:
+            payload['for_user'] = user_id
+
+        socketio.emit('game_update', {
+            'game_id': game_id,
+            'battle': payload,
+            'timestamp': now
+        }, room=f'game_{game_id}')
+    except Exception as e:
+        logger.warning(f'Failed to emit game state: {e}')
+
 
 if __name__ == '__main__':
     init_db()
