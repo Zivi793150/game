@@ -1,0 +1,35 @@
+# systemd unit для game_py бэкенда (Flask + SocketIO через gunicorn)
+# Файл: /etc/systemd/system/game_py.service
+# Запуск: sudo systemctl daemon-reload && sudo systemctl enable --now game_py
+
+[Unit]
+Description=game_py (Flask via Gunicorn)
+After=network.target
+
+[Service]
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/game_py
+
+# Production mode: включает ротацию логов и отключает debug
+Environment=FLASK_ENV=production
+# Секретный ключ для сессий — ОБЯЗАТЕЛЬНО замените на длинную случайную строку!
+Environment=SECRET_KEY=change_me_to_a_long_random_secret_key_1234567890
+
+# Для деплоя по IP на HTTP НЕ задаём SESSION_COOKIE_SECURE/SAMESITE.
+# По умолчанию в main.py: SameSite=Lax, Secure=false — идеально для HTTP.
+# CORS_ORIGINS не нужен: фронт и бэк на одном домене (same-origin через nginx).
+
+# Запуск: gunicorn с 1 воркером. ВАЖНО: для Flask-SocketIO НЕЛЬЗЯ использовать
+# несколько воркеров без message queue (Redis) — realtime-события (game_update,
+# комнаты) живут в памяти одного воркера, и эмиты из HTTP-обработчиков другого
+# воркера не доходят до клиентов. Один воркер (gthread — совместим с любым
+# Python, включая новые версии, где нет совместимого eventlet) полностью
+# решает проблему. Слушаем 127.0.0.1:5001.
+# Flask-SocketIO автоматически переключается в threading mode.
+ExecStart=/home/ubuntu/game_py/.venv/bin/gunicorn -w 1 -k gthread -b 127.0.0.1:5001 main:app
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
